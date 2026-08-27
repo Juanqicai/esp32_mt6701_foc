@@ -13,6 +13,13 @@
 #define MOTOR1_POSITION_DEBUG_INTERVAL_MS 1000
 static const double MOTOR1_POSITION_DEBUG_TARGETS_DEG[] = {0.0, 90.0, 180.0, 270.0};
 
+/* MT6701 单圈绝对位置遥测：通过 ESP-IDF 控制台 UART0（115200 baud）输出。
+ * 每行格式：MT6701_ABS,<motor>,count=<0..16383>,deg=<0..360)。
+ * 不改变 FOC 采样；只发送最近一次 motor.update() 已读取的编码器值。
+ */
+#define MT6701_ABSOLUTE_POSITION_UART_ENABLED 1
+#define MT6701_ABSOLUTE_POSITION_UART_INTERVAL_MS 20
+
 /*
  * 初始化与初始运行参数只在这里修改；参数在构造 Motor 时复制。
  * configured=false 的条目不会触碰任何 GPIO 或外设。
