@@ -1,9 +1,11 @@
 #include <math.h>
 #include <stdlib.h>
 #include "esp_err.h"
+#include "esp_log.h"
 #include "driver/gpio.h"
 #include "driver/pulse_cnt.h"
 #include "driver/i2c_master.h"
+#include "driver/spi_master.h"
 #include "mt6701.h"
 
 #define MT6701_I2C_ADDR        0x06
@@ -11,6 +13,9 @@
 #define MT6701_REG_ANGLE0      0x04
 #define MT6701_ANGLE_RESOLUTION 16384u
 #define MT6701_ABZ_MAX_PULSES  1024
+#define MT6701_SSI_HOST        SPI2_HOST
+
+static const char *TAG = "mt6701";
 
 struct mt6701_handle_s {
     mt6701_mode_t mode;
@@ -28,10 +33,31 @@ struct mt6701_handle_s {
             i2c_master_bus_handle_t bus;
             i2c_master_dev_handle_t dev;
         } i2c;
+
+        struct {
+            spi_device_handle_t dev;
+            uint32_t error_count;
+        } ssi;
     };
 
     float zero_offset;
 };
+
+static void mt6701_report_ssi_fault(
+    mt6701_handle_t enc,
+    const char *reason,
+    const uint8_t rx[3],
+    uint8_t status)
+{
+    enc->ssi.error_count++;
+
+    /* 首次故障立即提示；持续故障时约每 1000 次打印一次，避免占满控制环。 */
+    if (enc->ssi.error_count == 1 || enc->ssi.error_count % 1000u == 0u) {
+        ESP_LOGW(TAG,
+                 "SSI %s, rx=%02X %02X %02X, Mg=0x%X",
+                 reason, rx[0], rx[1], rx[2], status);
+    }
+}
 
 mt6701_handle_t mt6701_init(mt6701_config_t *cfg)
 {
@@ -81,7 +107,7 @@ mt6701_handle_t mt6701_init(mt6701_config_t *cfg)
         ESP_ERROR_CHECK(pcnt_unit_clear_count(enc->abz.pcnt_unit));
         ESP_ERROR_CHECK(pcnt_unit_start(enc->abz.pcnt_unit));
 
-    } else {
+    } else if (cfg->mode == MT6701_MODE_I2C) {
         i2c_master_bus_config_t bus_cfg = {
             .i2c_port = -1,
             .sda_io_num = cfg->i2c_sda,
@@ -99,6 +125,27 @@ mt6701_handle_t mt6701_init(mt6701_config_t *cfg)
         };
         ESP_ERROR_CHECK(i2c_master_bus_add_device(
             enc->i2c.bus, &dev_cfg, &enc->i2c.dev));
+
+    } else if (cfg->mode == MT6701_MODE_SSI) {
+        spi_bus_config_t bus_cfg = {
+            .mosi_io_num = -1,
+            .miso_io_num = cfg->ssi_do,
+            .sclk_io_num = cfg->ssi_clk,
+            .quadwp_io_num = -1,
+            .quadhd_io_num = -1,
+            .max_transfer_sz = 3,
+        };
+        ESP_ERROR_CHECK(spi_bus_initialize(
+            MT6701_SSI_HOST, &bus_cfg, SPI_DMA_DISABLED));
+
+        spi_device_interface_config_t dev_cfg = {
+            .clock_speed_hz = cfg->ssi_clk_hz ? cfg->ssi_clk_hz : 1000000,
+            .mode = 1,
+            .spics_io_num = cfg->ssi_csn,
+            .queue_size = 1,
+        };
+        ESP_ERROR_CHECK(spi_bus_add_device(
+            MT6701_SSI_HOST, &dev_cfg, &enc->ssi.dev));
     }
 
     return enc;
@@ -122,7 +169,7 @@ float mt6701_get_radians(mt6701_handle_t enc)
 
         return angle;
 
-    } else {
+    } else if (enc->mode == MT6701_MODE_I2C) {
         uint8_t reg = MT6701_REG_ANGLE6;
         uint8_t buf[2] = {0};
 
@@ -139,7 +186,54 @@ float mt6701_get_radians(mt6701_handle_t enc)
         if (angle >= 2.0f * (float)M_PI) angle -= 2.0f * (float)M_PI;
 
         return angle;
+
+    } else {
+        uint8_t tx[3] = {0xFF, 0xFF, 0xFF};
+        uint8_t rx[3] = {0};
+        spi_transaction_t transaction = {
+            .length = 24,
+            .tx_buffer = tx,
+            .rx_buffer = rx,
+        };
+
+        esp_err_t err = spi_device_transmit(enc->ssi.dev, &transaction);
+        if (err != ESP_OK) return -1.0f;
+
+        uint32_t frame = ((uint32_t)rx[0] << 16) |
+                         ((uint32_t)rx[1] << 8) |
+                         (uint32_t)rx[2];
+
+        /* byte 1 的低两位是 Mg[3:2]，byte 2 的高两位是 Mg[1:0]。 */
+        uint8_t status = (uint8_t)(((rx[1] & 0x03u) << 2) | (rx[2] >> 6));
+        /* Mg[1:0]：0 正常，1 磁场过强，2 磁场太弱，3 保留/无效。 */
+        if ((status & 0x03u) != 0u) {
+            mt6701_report_ssi_fault(enc, "magnetic field status invalid", rx, status);
+            return -1.0f;
+        }
+        enc->ssi.error_count = 0;
+
+        uint16_t raw = (uint16_t)((frame >> 10) & 0x3FFFu);
+        float angle = (float)raw * 2.0f * (float)M_PI
+                    / (float)MT6701_ANGLE_RESOLUTION;
+        angle -= enc->zero_offset;
+
+        while (angle < 0.0f) angle += 2.0f * (float)M_PI;
+        while (angle >= 2.0f * (float)M_PI) angle -= 2.0f * (float)M_PI;
+
+        return angle;
     }
+}
+
+float mt6701_get_raw_radians(mt6701_handle_t enc)
+{
+    if (!enc) return -1.0f;
+
+    /* 读取原始角度时临时忽略软件零点，供 FOC 校准计算电角度零点。 */
+    float saved_zero = enc->zero_offset;
+    enc->zero_offset = 0.0f;
+    float angle = mt6701_get_radians(enc);
+    enc->zero_offset = saved_zero;
+    return angle;
 }
 
 float mt6701_get_degrees(mt6701_handle_t enc)
@@ -156,6 +250,8 @@ void mt6701_set_zero(mt6701_handle_t enc)
         pcnt_unit_get_count(enc->abz.pcnt_unit, &count);
         enc->abz.count_offset = -count;
         enc->zero_offset = 0.0f;
+    } else if (enc->mode == MT6701_MODE_I2C) {
+        enc->zero_offset = mt6701_get_radians(enc);
     } else {
         enc->zero_offset = mt6701_get_radians(enc);
     }
@@ -171,9 +267,12 @@ void mt6701_deinit(mt6701_handle_t enc)
         pcnt_del_channel(enc->abz.pcnt_ch);
         pcnt_del_unit(enc->abz.pcnt_unit);
 
-    } else {
+    } else if (enc->mode == MT6701_MODE_I2C) {
         i2c_master_bus_rm_device(enc->i2c.dev);
         i2c_del_master_bus(enc->i2c.bus);
+    } else {
+        spi_bus_remove_device(enc->ssi.dev);
+        spi_bus_free(MT6701_SSI_HOST);
     }
 
     free(enc);

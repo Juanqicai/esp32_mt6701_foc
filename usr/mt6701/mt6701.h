@@ -11,6 +11,7 @@ typedef struct mt6701_handle_s *mt6701_handle_t;
 typedef enum {
     MT6701_MODE_ABZ,
     MT6701_MODE_I2C,
+    MT6701_MODE_SSI,
 } mt6701_mode_t;
 
 typedef struct {
@@ -26,11 +27,24 @@ typedef struct {
     int i2c_sda;                   /**< I2C SDA GPIO */
     int i2c_scl;                   /**< I2C SCL GPIO */
     uint32_t i2c_clk_hz;           /**< I2C 时钟频率 (Hz) */
+
+    /** SSI 参数 */
+    int ssi_do;                    /**< SSI DO GPIO */
+    int ssi_clk;                   /**< SSI CLK GPIO */
+    int ssi_csn;                   /**< SSI CSN GPIO */
+    uint32_t ssi_clk_hz;           /**< SSI 时钟频率 (Hz) */
 } mt6701_config_t;
 
 mt6701_handle_t mt6701_init(mt6701_config_t *cfg);
 
 float mt6701_get_radians(mt6701_handle_t enc);
+
+/**
+ * @brief 读取编码器的绝对机械角度，不应用软件零点偏移
+ *
+ * 返回范围为 [0, 2π)，读取失败返回 -1。
+ */
+float mt6701_get_raw_radians(mt6701_handle_t enc);
 
 float mt6701_get_degrees(mt6701_handle_t enc);
 
