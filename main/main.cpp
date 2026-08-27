@@ -1,16 +1,55 @@
 #include <array>
+#include <cmath>
 #include <memory>
 #include <new>
 
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
 #include "freertos/task.h"
 
 #include "Motor.hpp"
 #include "motors.h"
 
 static const char *TAG = "app";
+
+struct Mt6701PositionSample {
+    const char *motor_name;
+    float angle_rad;
+    double position_deg;
+    double target_position_deg;
+    double resolved_target_deg;
+    float speed_rps;
+    float reference_speed_rps;
+    float vq_v;
+};
+
+/* UART 发送可能等待 FIFO 空间，必须放在低优先级任务，不能阻塞 1 ms FOC 任务。 */
+static void mt6701_uart_telemetry_task(void *argument)
+{
+    QueueHandle_t queue = static_cast<QueueHandle_t>(argument);
+    constexpr float kRadiansToDegrees = 57.29577951308232f;
+    constexpr unsigned kMt6701CountsPerRevolution = 16384;
+    constexpr float kDegreesPerCount = 360.0f / kMt6701CountsPerRevolution;
+
+    while (true) {
+        Mt6701PositionSample sample{};
+        if (xQueueReceive(queue, &sample, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+        const unsigned raw_count = static_cast<unsigned>(
+            std::lround(sample.angle_rad * kRadiansToDegrees / kDegreesPerCount))
+            % kMt6701CountsPerRevolution;
+        ESP_LOGI("MT6701_ABS",
+                 "%s,count=%u,raw_deg=%.3f,pos_deg=%.3f,target_deg=%.3f,resolved_deg=%.3f,"
+                 "speed_rps=%.3f,ref_rps=%.3f,vq_v=%.3f",
+                 sample.motor_name, raw_count,
+                 static_cast<double>(sample.angle_rad * kRadiansToDegrees), sample.position_deg,
+                 sample.target_position_deg, sample.resolved_target_deg, sample.speed_rps,
+                 sample.reference_speed_rps, sample.vq_v);
+    }
+}
 
 extern "C" void app_main(void)
 {
@@ -22,6 +61,12 @@ extern "C" void app_main(void)
     const int64_t position_debug_interval_us = (int64_t)MOTOR1_POSITION_DEBUG_INTERVAL_MS * 1000;
     if (MOTOR1_POSITION_DEBUG_ENABLED && position_debug_interval_us <= 0) {
         ESP_LOGE(TAG, "position debug interval must be positive");
+        return;
+    }
+    const int64_t absolute_position_uart_interval_us =
+        (int64_t)MT6701_ABSOLUTE_POSITION_UART_INTERVAL_MS * 1000;
+    if (MT6701_ABSOLUTE_POSITION_UART_ENABLED && absolute_position_uart_interval_us <= 0) {
+        ESP_LOGE(TAG, "MT6701 absolute-position UART interval must be positive");
         return;
     }
 
@@ -80,6 +125,18 @@ extern "C" void app_main(void)
     static_assert(position_debug_target_count > 0);
     size_t position_debug_step = 0;
     int64_t next_position_debug_us = esp_timer_get_time();
+    int64_t next_absolute_position_uart_us = esp_timer_get_time();
+    QueueHandle_t telemetry_queue = nullptr;
+    if (MT6701_ABSOLUTE_POSITION_UART_ENABLED) {
+        telemetry_queue = xQueueCreate(8, sizeof(Mt6701PositionSample));
+        if (!telemetry_queue ||
+            xTaskCreate(mt6701_uart_telemetry_task, "mt6701_uart", 2048, telemetry_queue,
+                        tskIDLE_PRIORITY, nullptr) != pdPASS) {
+            ESP_LOGE(TAG, "failed to create MT6701 UART telemetry task");
+            stop_all();
+            return;
+        }
+    }
 
     /* 运行时控制也在此任务调用。关闭调试序列后可设置自己的速度/位置目标。
      * 位置调试只改 1 号目标，不阻塞控制循环，也不修改 2 号的指令。
@@ -111,6 +168,30 @@ extern "C" void app_main(void)
                 ESP_LOGE(TAG, "%s update failed: %s; all motors stopped",
                          motor->name(), esp_err_to_name(error));
                 return;
+            }
+        }
+
+        /* 只将 update() 刚采样的原始单圈角度放入队列，不额外读取 SSI/SPI，
+         * 也不在此 1 ms FOC 任务中等待 UART。
+         */
+        if (telemetry_queue) {
+            const int64_t now_us = esp_timer_get_time();
+            if (now_us >= next_absolute_position_uart_us) {
+                for (const auto& motor : motors) {
+                    if (!motor) continue;
+                    Motor::State state{};
+                    if (motor->getState(state) == ESP_OK) {
+                        const Mt6701PositionSample sample{
+                            motor->name(), state.encoder_angle_rad, state.position_deg,
+                            state.target_position_deg, state.resolved_target_deg, state.speed_rps,
+                            state.reference_speed_rps, state.vq_v,
+                        };
+                        /* 队列满时丢弃旧周期的遥测，绝不等待控制任务。 */
+                        (void)xQueueSend(telemetry_queue, &sample, 0);
+                    }
+                }
+                /* 晚调度时跳到新的间隔，不连续补发过期遥测。 */
+                next_absolute_position_uart_us = now_us + absolute_position_uart_interval_us;
             }
         }
     }

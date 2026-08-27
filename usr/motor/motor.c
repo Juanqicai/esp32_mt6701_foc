@@ -11,12 +11,23 @@
 
 #define TWO_PI (2.0f * (float)M_PI)
 #define POSITION_MAX_NO_WRAP_DEG 359.9
+/* MT6701 单圈零点附近的正常跨越在 1 ms 内仅为几度。若一端处于零点附近、
+ * 另一端却相差超过 45°，不能把该值作为真实机械位移交给位置环。
+ */
+#define ENCODER_ZERO_EDGE_RAD ((float)M_PI / 6.0f)
+#define ENCODER_ZERO_CROSSING_MAX_STEP_RAD ((float)M_PI / 4.0f)
 
 typedef struct {
     float previous;
     double continuous;
     bool valid;
 } angle_tracker_t;
+
+typedef enum {
+    ANGLE_SAMPLE_OK,
+    ANGLE_SAMPLE_REJECTED_AT_ZERO,
+    ANGLE_SAMPLE_FAILED,
+} angle_sample_result_t;
 
 struct motor_s {
     motor_config_t config;
@@ -30,6 +41,7 @@ struct motor_s {
     int64_t previous_sample_us;
     double fast_speed_angle_sum;
     float speed_integral_v;
+    uint32_t zero_cross_rejection_count;
 };
 
 /* 仅记录外设所有权；控制状态、积分和编码器数据都在各实例内。 */
@@ -44,6 +56,11 @@ static float wrap_angle(float angle)
 static float clamp_value(float value, float lower, float upper)
 {
     return fminf(fmaxf(value, lower), upper);
+}
+
+static bool angle_is_near_zero(float angle)
+{
+    return angle < ENCODER_ZERO_EDGE_RAD || angle > TWO_PI - ENCODER_ZERO_EDGE_RAD;
 }
 
 static double wrap_degrees(double degrees)
@@ -63,11 +80,12 @@ static bool position_target_is_valid(const motor_position_config_t *config, doub
 }
 
 /* 相邻采样之间不得转过半圈；累计使用 double，避免多圈后丢失小角度增量。 */
-static bool read_tracked_angle(mt6701_handle_t encoder, angle_tracker_t *tracker)
+static angle_sample_result_t read_tracked_angle(
+    mt6701_handle_t encoder, angle_tracker_t *tracker, float *rejected_delta)
 {
     float angle = mt6701_get_raw_radians(encoder);
     if (!isfinite(angle) || angle < 0.0f || angle >= TWO_PI) {
-        return false;
+        return ANGLE_SAMPLE_FAILED;
     }
 
     if (tracker->valid) {
@@ -77,13 +95,20 @@ static bool read_tracked_angle(mt6701_handle_t encoder, angle_tracker_t *tracker
         } else if (delta < -(float)M_PI) {
             delta += TWO_PI;
         }
+        if ((angle_is_near_zero(tracker->previous) || angle_is_near_zero(angle)) &&
+            fabsf(delta) > ENCODER_ZERO_CROSSING_MAX_STEP_RAD) {
+            if (rejected_delta) {
+                *rejected_delta = delta;
+            }
+            return ANGLE_SAMPLE_REJECTED_AT_ZERO;
+        }
         tracker->continuous += delta;
     } else {
         tracker->continuous = angle;
         tracker->valid = true;
     }
     tracker->previous = angle;
-    return true;
+    return ANGLE_SAMPLE_OK;
 }
 
 static bool config_is_valid(const motor_config_t *config)
@@ -287,7 +312,7 @@ esp_err_t motor_calibrate(motor_handle_t motor)
     const motor_config_t *config = &motor->config;
     const float align_angle = 1.5f * (float)M_PI;
     angle_tracker_t tracker = {0};
-    if (!read_tracked_angle(motor->encoder, &tracker)) {
+    if (read_tracked_angle(motor->encoder, &tracker, NULL) != ANGLE_SAMPLE_OK) {
         return motor_fail(motor, ESP_FAIL, "encoder read failed before calibration");
     }
 
@@ -298,7 +323,7 @@ esp_err_t motor_calibrate(motor_handle_t motor)
     ESP_LOGI(config->name, "settling rotor...");
     foc_run(motor->foc, 0.0f, config->align_voltage_v, align_angle);
     vTaskDelay(pdMS_TO_TICKS(config->align_hold_ms));
-    if (!read_tracked_angle(motor->encoder, &tracker)) {
+    if (read_tracked_angle(motor->encoder, &tracker, NULL) != ANGLE_SAMPLE_OK) {
         return motor_fail(motor, ESP_FAIL, "encoder read failed while settling");
     }
     double start_angle = tracker.continuous;
@@ -308,7 +333,7 @@ esp_err_t motor_calibrate(motor_handle_t motor)
         float angle = align_angle + TWO_PI * (float)i / (float)config->direction_scan_steps;
         foc_run(motor->foc, 0.0f, config->align_voltage_v, angle);
         vTaskDelay(pdMS_TO_TICKS(config->direction_scan_step_ms));
-        if (!read_tracked_angle(motor->encoder, &tracker)) {
+        if (read_tracked_angle(motor->encoder, &tracker, NULL) != ANGLE_SAMPLE_OK) {
             return motor_fail(motor, ESP_FAIL, "encoder read failed during forward scan");
         }
         if (i == config->direction_scan_steps) {
@@ -321,7 +346,7 @@ esp_err_t motor_calibrate(motor_handle_t motor)
         float angle = align_angle + TWO_PI * (float)i / (float)config->direction_scan_steps;
         foc_run(motor->foc, 0.0f, config->align_voltage_v, angle);
         vTaskDelay(pdMS_TO_TICKS(config->direction_scan_step_ms));
-        if (!read_tracked_angle(motor->encoder, &tracker)) {
+        if (read_tracked_angle(motor->encoder, &tracker, NULL) != ANGLE_SAMPLE_OK) {
             return motor_fail(motor, ESP_FAIL, "encoder read failed during reverse scan");
         }
         if (i == 0) {
@@ -344,7 +369,7 @@ esp_err_t motor_calibrate(motor_handle_t motor)
     ESP_LOGI(config->name, "sensor direction: %s", direction > 0 ? "CW (+1)" : "CCW (-1)");
     foc_run(motor->foc, 0.0f, config->align_voltage_v, align_angle);
     vTaskDelay(pdMS_TO_TICKS(config->align_hold_ms));
-    if (!read_tracked_angle(motor->encoder, &tracker)) {
+    if (read_tracked_angle(motor->encoder, &tracker, NULL) != ANGLE_SAMPLE_OK) {
         return motor_fail(motor, ESP_FAIL, "encoder read failed while finding zero");
     }
 
@@ -516,11 +541,36 @@ esp_err_t motor_update(motor_handle_t motor)
         return ESP_ERR_INVALID_STATE;
     }
 
+    int64_t now_us = esp_timer_get_time();
     double previous_angle = motor->tracker.continuous;
-    if (!read_tracked_angle(motor->encoder, &motor->tracker)) {
+    float rejected_delta = 0.0f;
+    angle_sample_result_t sample_result =
+        read_tracked_angle(motor->encoder, &motor->tracker, &rejected_delta);
+    if (sample_result == ANGLE_SAMPLE_FAILED) {
         return motor_fail(motor, ESP_FAIL, "encoder read failed");
     }
-    int64_t now_us = esp_timer_get_time();
+    if (sample_result == ANGLE_SAMPLE_REJECTED_AT_ZERO) {
+        /* 不允许异常跨零值重写位置；本周期将扭矩置零，避免位置环产生大电流。 */
+        motor->speed_integral_v = 0.0f;
+        motor->speed_angle_sum = 0.0;
+        motor->speed_time_sum_us = 0;
+        motor->previous_sample_us = now_us;
+        motor->state.reference_speed_rps = 0.0f;
+        motor->state.speed_rps = 0.0f;
+        motor->state.velocity_rad_s = 0.0f;
+        motor->state.vq_v = 0.0f;
+        motor->fast_speed_angle_sum = 0.0;
+        if (motor->zero_cross_rejection_count++ == 0u) {
+            ESP_LOGW(motor->config.name,
+                     "MT6701 zero-cross jump %.1f deg ignored; torque set to zero",
+                     rejected_delta * 180.0f / (float)M_PI);
+        }
+        if (motor->state.enabled) {
+            foc_run(motor->foc, 0.0f, 0.0f, motor->state.electrical_angle_rad);
+        }
+        return ESP_OK;
+    }
+    motor->zero_cross_rejection_count = 0;
     int64_t elapsed_us = now_us - motor->previous_sample_us;
     if (elapsed_us < 0) {
         return motor_fail(motor, ESP_ERR_INVALID_STATE, "sample time went backwards");

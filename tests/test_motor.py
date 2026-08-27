@@ -46,14 +46,32 @@ esp_err_t gpio_set_level(int pin, uint32_t level);
 #pragma once
 #include <stdint.h>
 typedef uint32_t TickType_t;
+typedef int BaseType_t;
+#define pdTRUE 1
+#define pdFALSE 0
+#define pdPASS 1
+#define tskIDLE_PRIORITY 0
+#define portMAX_DELAY UINT32_MAX
 #define pdMS_TO_TICKS(ms) ((TickType_t)(ms))
 """,
     "freertos/task.h": """
 #pragma once
 #include "FreeRTOS.h"
+typedef void (*TaskFunction_t)(void *);
+BaseType_t xTaskCreate(TaskFunction_t task, const char *name, uint32_t stack_depth,
+                       void *parameter, unsigned priority, void *task_handle);
 void vTaskDelay(TickType_t ticks);
 TickType_t xTaskGetTickCount(void);
 void vTaskDelayUntil(TickType_t *previous_wake, TickType_t increment);
+""",
+    "freertos/queue.h": """
+#pragma once
+#include <stddef.h>
+#include "FreeRTOS.h"
+typedef void *QueueHandle_t;
+QueueHandle_t xQueueCreate(unsigned length, size_t item_size);
+BaseType_t xQueueSend(QueueHandle_t queue, const void *item, TickType_t wait);
+BaseType_t xQueueReceive(QueueHandle_t queue, void *item, TickType_t wait);
 """,
     "hal/spi_types.h": """
 #pragma once
@@ -71,9 +89,11 @@ typedef struct {
 } spi_bus_config_t;
 typedef struct {
     int clock_speed_hz, mode, spics_io_num, queue_size;
+    unsigned flags, cs_ena_pretrans, cs_ena_posttrans;
 } spi_device_interface_config_t;
-typedef struct { size_t length; void *rx_buffer; } spi_transaction_t;
+typedef struct { size_t length, rxlength; void *rx_buffer; } spi_transaction_t;
 #define SPI_DMA_DISABLED 0
+#define SPI_DEVICE_HALFDUPLEX (1u << 3)
 esp_err_t spi_bus_initialize(spi_host_device_t host, const spi_bus_config_t *config, int dma);
 esp_err_t spi_bus_free(spi_host_device_t host);
 esp_err_t spi_bus_add_device(spi_host_device_t host, const spi_device_interface_config_t *config,
@@ -348,6 +368,36 @@ static void test_lifecycle_and_feedback(int sensor_direction)
     assert(!foc_live && !encoder_live && enable_level == 0);
 }
 
+static void test_zero_crossing_jump_guard(void)
+{
+    reset_stubs(1);
+    motor_handle_t motor = NULL;
+    assert(motor_init(&MOTOR_CONFIG, &motor) == ESP_OK);
+    assert(motor_calibrate(motor) == ESP_OK);
+    follow_scan = false;
+    assert(motor_set_vq(motor, 1.0f) == ESP_OK);
+
+    raw_angle = 6.20f;
+    now_us += 1000;
+    assert(motor_update(motor) == ESP_OK);
+    motor_state_t before = state_of(motor);
+
+    /* 359° 附近跳到 200° 时，不能被累计为反向 159°。 */
+    raw_angle = 3.50f;
+    now_us += 1000;
+    assert(motor_update(motor) == ESP_OK);
+    motor_state_t rejected = state_of(motor);
+    near(rejected.position_deg, before.position_deg, 1e-6);
+    near(rejected.encoder_angle_rad, before.encoder_angle_rad, 1e-6);
+    near(rejected.vq_v, 0, 1e-6);
+    assert(rejected.calibrated && rejected.enabled && rejected.fault == ESP_OK);
+
+    raw_angle = 6.22f;
+    now_us += 1000;
+    assert(motor_update(motor) == ESP_OK);
+    motor_deinit(motor);
+}
+
 static void test_failure_paths(void)
 {
     reset_stubs(1);
@@ -501,6 +551,7 @@ int run_motor_tests(void)
 {
     test_lifecycle_and_feedback(1);
     test_lifecycle_and_feedback(-1);
+    test_zero_crossing_jump_guard();
     test_failure_paths();
     test_speed_control(1);
     test_speed_control(-1);
@@ -790,7 +841,8 @@ static void place_stopped_motor(Motor& motor, double degrees)
 {
     motor.stop();
     double change = degrees - state_of(motor).position_deg;
-    int samples = (int)std::ceil(std::fabs(change) / 90.0);
+    /* 与真实 1 ms 采样一致：每步不跨越零点保护的 45° 上限。 */
+    int samples = (int)std::ceil(std::fabs(change) / 30.0);
     if (samples < 1) samples = 1;
     float delta = (float)(rigs[0].direction * change / samples / 360.0 * tau);
     for (int i = 0; i < samples; ++i) {
@@ -1024,6 +1076,7 @@ esp_err_t spi_bus_add_device(spi_host_device_t host, const spi_device_interface_
 {
     assert(bus_live[host] && !device_live[host]);
     assert(config->mode == 1 && config->queue_size == 1 && config->clock_speed_hz == 1000000);
+    assert(config->spics_io_num == 47);
     if ((int)host == fail_add_host) return ESP_FAIL;
     device_live[host] = true;
     *device = &devices[host];
@@ -1037,7 +1090,7 @@ esp_err_t spi_bus_remove_device(spi_device_handle_t device)
 }
 esp_err_t spi_device_transmit(spi_device_handle_t device, spi_transaction_t *transaction)
 {
-    assert(device_live[device->host] && transaction->length == 24);
+    assert(device_live[device->host] && transaction->length == 24 && transaction->rxlength == 0);
     uint16_t raw = device->host == SPI2_HOST ? 4096 : 12288;
     uint8_t *bytes = transaction->rx_buffer;
     bytes[0] = (uint8_t)(raw >> 6);
@@ -1102,6 +1155,8 @@ void stopped();
 // 这里只替换电机硬件对象，实际编译并运行 main/main.cpp 的调度逻辑。
 class Motor {
 public:
+    using State = motor_state_t;
+
     explicit Motor(const motor_config_t& config) : config_(config) { app_test::created(); }
     ~Motor() { stop(); }
     esp_err_t init() { return ESP_OK; }
@@ -1109,6 +1164,10 @@ public:
     esp_err_t start() { app_test::started(); return ESP_OK; }
     esp_err_t setPosition(double degrees) { app_test::commanded(degrees); return ESP_OK; }
     esp_err_t update() { return app_test::updated(); }
+    esp_err_t getState(State& state) const {
+        state = {};
+        return ESP_OK;
+    }
     void stop() { app_test::stopped(); }
     const motor_config_t& config() const { return config_; }
     const char* name() const { return config_.name; }
@@ -1124,6 +1183,7 @@ APP_HARNESS = r"""
 #include <cstdio>
 #include "Motor.hpp"
 #include "esp_timer.h"
+#include "freertos/queue.h"
 #include "freertos/task.h"
 
 extern "C" void app_main(void);
@@ -1150,6 +1210,10 @@ void stopped() { ++stop_count; }
 int64_t esp_timer_get_time(void) { return app_test::clock_us; }
 TickType_t xTaskGetTickCount(void) { return (TickType_t)(app_test::clock_us / 1000); }
 void vTaskDelay(TickType_t) { assert(false && "main must not sleep for the debug interval"); }
+BaseType_t xTaskCreate(TaskFunction_t, const char *, uint32_t, void *, unsigned, void *) { return pdPASS; }
+QueueHandle_t xQueueCreate(unsigned, size_t) { return reinterpret_cast<QueueHandle_t>(1); }
+BaseType_t xQueueSend(QueueHandle_t, const void *, TickType_t) { return pdTRUE; }
+BaseType_t xQueueReceive(QueueHandle_t, void *, TickType_t) { return pdFALSE; }
 void vTaskDelayUntil(TickType_t *previous_wake, TickType_t increment) {
     assert(increment == 1);
     *previous_wake += increment;

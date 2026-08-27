@@ -77,3 +77,5 @@ Desktop.ini
 *.sln.docstates # Visual Studio
 # Local reference material; kept for development but excluded from commits.
 references/
+
+.vscode/
