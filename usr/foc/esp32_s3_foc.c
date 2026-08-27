@@ -1,20 +1,20 @@
 #include <math.h>
+#include <stdbool.h>
 #include <stdlib.h>
+#include "esp_check.h"
 #include "esp_err.h"
 #include "driver/mcpwm_prelude.h"
 #include "esp32_s3_foc.h"
-#include "esp32_s3_foc_config.h"
 
 static const char *TAG = "foc";
 
-static const foc_system_config_t s_default_config = FOC_SYSTEM_CONFIG_DEFAULT();
-
 struct foc_handle_s {
-    foc_mcpwm_group_t group;
     float dc_bus_voltage;
     uint32_t period_ticks;
 
     mcpwm_timer_handle_t timer;
+    bool timer_enabled;
+    bool timer_started;
     struct {
         mcpwm_oper_handle_t oper;
         mcpwm_cmpr_handle_t cmp;
@@ -24,9 +24,13 @@ struct foc_handle_s {
 
 static const float SQRT3_2 = 0.8660254037844386f;
 
-foc_handle_t foc_init(foc_init_config_t *cfg)
+foc_handle_t foc_init(const foc_init_config_t *cfg)
 {
-    if (!cfg) {
+    if (!cfg || !isfinite(cfg->dc_bus_voltage) || cfg->dc_bus_voltage <= 0.0f ||
+        cfg->pwm_freq_hz == 0 || cfg->pwm_resolution_bits == 0 ||
+        cfg->pwm_resolution_bits > 16 ||
+        ((uint64_t)cfg->pwm_freq_hz << cfg->pwm_resolution_bits) > UINT32_MAX ||
+        (cfg->group != FOC_MCPWM_GROUP_0 && cfg->group != FOC_MCPWM_GROUP_1)) {
         return NULL;
     }
 
@@ -35,18 +39,11 @@ foc_handle_t foc_init(foc_init_config_t *cfg)
         return NULL;
     }
 
-    foc->group = cfg->group;
+    foc->dc_bus_voltage = cfg->dc_bus_voltage;
+    esp_err_t ret = ESP_OK;
 
-    float dc_bus;
-    if (cfg->dc_bus_voltage <= 0.0f) {
-        dc_bus = s_default_config.dc_bus_voltage;
-    } else {
-        dc_bus = cfg->dc_bus_voltage;
-    }
-    foc->dc_bus_voltage = dc_bus;
-
-    uint32_t freq = s_default_config.pwm_freq_hz;
-    uint32_t bits = s_default_config.pwm_resolution_bits;
+    uint32_t freq = cfg->pwm_freq_hz;
+    uint32_t bits = cfg->pwm_resolution_bits;
     uint32_t period = (1u << bits) - 1u;
     foc->period_ticks = period;
 
@@ -59,7 +56,7 @@ foc_handle_t foc_init(foc_init_config_t *cfg)
         .period_ticks = period,
         .count_mode = MCPWM_TIMER_COUNT_MODE_UP,
     };
-    ESP_ERROR_CHECK(mcpwm_new_timer(&timer_cfg, &foc->timer));
+    ESP_GOTO_ON_ERROR(mcpwm_new_timer(&timer_cfg, &foc->timer), fail, TAG, "FOC peripheral initialization failed");
 
     int gpio[] = {cfg->gpio_u, cfg->gpio_v, cfg->gpio_w};
 
@@ -67,47 +64,56 @@ foc_handle_t foc_init(foc_init_config_t *cfg)
         mcpwm_operator_config_t op_cfg = {
             .group_id = (int)cfg->group,
         };
-        ESP_ERROR_CHECK(mcpwm_new_operator(&op_cfg, &foc->phase[i].oper));
-        ESP_ERROR_CHECK(mcpwm_operator_connect_timer(
-            foc->phase[i].oper, foc->timer));
+        ESP_GOTO_ON_ERROR(mcpwm_new_operator(&op_cfg, &foc->phase[i].oper), fail, TAG, "FOC peripheral initialization failed");
+        ESP_GOTO_ON_ERROR(mcpwm_operator_connect_timer(
+            foc->phase[i].oper, foc->timer), fail, TAG, "FOC peripheral initialization failed");
 
         mcpwm_comparator_config_t cmp_cfg = {
             .flags.update_cmp_on_tez = true,
         };
-        ESP_ERROR_CHECK(mcpwm_new_comparator(
-            foc->phase[i].oper, &cmp_cfg, &foc->phase[i].cmp));
+        ESP_GOTO_ON_ERROR(mcpwm_new_comparator(
+            foc->phase[i].oper, &cmp_cfg, &foc->phase[i].cmp), fail, TAG, "FOC peripheral initialization failed");
 
         mcpwm_generator_config_t gen_cfg = {
             .gen_gpio_num = gpio[i],
         };
-        ESP_ERROR_CHECK(mcpwm_new_generator(
-            foc->phase[i].oper, &gen_cfg, &foc->phase[i].gen));
+        ESP_GOTO_ON_ERROR(mcpwm_new_generator(
+            foc->phase[i].oper, &gen_cfg, &foc->phase[i].gen), fail, TAG, "FOC peripheral initialization failed");
 
-        ESP_ERROR_CHECK(mcpwm_generator_set_action_on_timer_event(
+        ESP_GOTO_ON_ERROR(mcpwm_generator_set_action_on_timer_event(
             foc->phase[i].gen,
             MCPWM_GEN_TIMER_EVENT_ACTION(
                 MCPWM_TIMER_DIRECTION_UP,
                 MCPWM_TIMER_EVENT_EMPTY,
-                MCPWM_GEN_ACTION_HIGH)));
+                MCPWM_GEN_ACTION_HIGH)), fail, TAG, "FOC peripheral initialization failed");
 
-        ESP_ERROR_CHECK(mcpwm_generator_set_action_on_compare_event(
+        ESP_GOTO_ON_ERROR(mcpwm_generator_set_action_on_compare_event(
             foc->phase[i].gen,
             MCPWM_GEN_COMPARE_EVENT_ACTION(
                 MCPWM_TIMER_DIRECTION_UP,
                 foc->phase[i].cmp,
-                MCPWM_GEN_ACTION_LOW)));
+                MCPWM_GEN_ACTION_LOW)), fail, TAG, "FOC peripheral initialization failed");
 
-        mcpwm_comparator_set_compare_value(foc->phase[i].cmp, 0);
+        ESP_GOTO_ON_ERROR(mcpwm_comparator_set_compare_value(foc->phase[i].cmp, 0),
+                          fail, TAG, "set initial comparator failed");
     }
 
-    ESP_ERROR_CHECK(mcpwm_timer_enable(foc->timer));
-    ESP_ERROR_CHECK(mcpwm_timer_start_stop(
-        foc->timer, MCPWM_TIMER_START_NO_STOP));
+    ESP_GOTO_ON_ERROR(mcpwm_timer_enable(foc->timer), fail, TAG, "FOC peripheral initialization failed");
+    foc->timer_enabled = true;
+    ESP_GOTO_ON_ERROR(mcpwm_timer_start_stop(
+        foc->timer, MCPWM_TIMER_START_NO_STOP), fail, TAG, "FOC peripheral initialization failed");
+    foc->timer_started = true;
 
     return foc;
+
+fail:
+    /* 只释放本次已成功创建的对象，不 abort/reboot 其他正在运行的电机。 */
+    ESP_LOGE(TAG, "init failed: %s", esp_err_to_name(ret));
+    foc_deinit(foc);
+    return NULL;
 }
 
-void foc_run(foc_handle_t foc, float id, float iq, float theta_el)
+void foc_run(foc_handle_t foc, float ud, float uq, float theta_el)
 {
     if (!foc) {
         return;
@@ -116,8 +122,8 @@ void foc_run(foc_handle_t foc, float id, float iq, float theta_el)
     float c = cosf(theta_el);
     float s = sinf(theta_el);
 
-    float V_alpha = id * c - iq * s;
-    float V_beta  = id * s + iq * c;
+    float V_alpha = ud * c - uq * s;
+    float V_beta  = ud * s + uq * c;
 
     float Vu = V_alpha;
     float Vv = -0.5f * V_alpha + SQRT3_2 * V_beta;
@@ -172,15 +178,27 @@ void foc_deinit(foc_handle_t foc)
         return;
     }
 
-    mcpwm_timer_start_stop(foc->timer, MCPWM_TIMER_STOP_EMPTY);
-    mcpwm_timer_disable(foc->timer);
+    if (foc->timer_started) {
+        mcpwm_timer_start_stop(foc->timer, MCPWM_TIMER_STOP_EMPTY);
+    }
+    if (foc->timer_enabled) {
+        mcpwm_timer_disable(foc->timer);
+    }
 
     for (int i = 0; i < 3; i++) {
-        mcpwm_del_generator(foc->phase[i].gen);
-        mcpwm_del_comparator(foc->phase[i].cmp);
-        mcpwm_del_operator(foc->phase[i].oper);
+        if (foc->phase[i].gen) {
+            mcpwm_del_generator(foc->phase[i].gen);
+        }
+        if (foc->phase[i].cmp) {
+            mcpwm_del_comparator(foc->phase[i].cmp);
+        }
+        if (foc->phase[i].oper) {
+            mcpwm_del_operator(foc->phase[i].oper);
+        }
     }
-    mcpwm_del_timer(foc->timer);
+    if (foc->timer) {
+        mcpwm_del_timer(foc->timer);
+    }
 
     free(foc);
 }

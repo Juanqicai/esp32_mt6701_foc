@@ -1,0 +1,2 @@
+# motor_update() 的默认调度周期为 1 ms。
+CONFIG_FREERTOS_HZ=1000

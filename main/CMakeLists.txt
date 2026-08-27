@@ -1,10 +1,16 @@
-idf_component_register(SRCS "main.c"
+idf_component_register(SRCS "main.cpp"
+                            "../usr/motor/Motor.cpp"
+                            "../usr/motor/motor.c"
                             "../usr/foc/esp32_s3_foc.c"
                             "../usr/mt6701/mt6701.c"
-                    PRIV_REQUIRES driver
+                    PRIV_REQUIRES esp_driver_gpio
                                   esp_driver_mcpwm
-                                  esp_driver_pcnt
+                                  esp_driver_spi
+                                  esp_timer
                     INCLUDE_DIRS ""
+                                  "../usr/motor"
                                   "../usr/foc"
-                                  "../usr/usr_config"
+                                  "../config"
                                   "../usr/mt6701")
+
+target_compile_features(${COMPONENT_LIB} PUBLIC cxx_std_20)

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdint.h>
+#include "hal/spi_types.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -8,49 +9,32 @@ extern "C" {
 
 typedef struct mt6701_handle_s *mt6701_handle_t;
 
-typedef enum {
-    MT6701_MODE_ABZ,
-    MT6701_MODE_I2C,
-    MT6701_MODE_SSI,
-} mt6701_mode_t;
-
+/* MT6701 的 SSI 接线参数。 */
 typedef struct {
-    mt6701_mode_t mode;
-
-    /** ABZ 模式参数 */
-    int gpio_a;                    /**< A 相 GPIO */
-    int gpio_b;                    /**< B 相 GPIO */
-    int gpio_z;                    /**< Z 相 GPIO (索引脉冲, -1 表示不用) */
-    uint16_t abz_pulses_per_round; /**< ABZ 模式下每转脉冲数 (1~1024) */
-
-    /** I2C 模式参数 */
-    int i2c_sda;                   /**< I2C SDA GPIO */
-    int i2c_scl;                   /**< I2C SCL GPIO */
-    uint32_t i2c_clk_hz;           /**< I2C 时钟频率 (Hz) */
-
-    /** SSI 参数 */
-    int ssi_do;                    /**< SSI DO GPIO */
-    int ssi_clk;                   /**< SSI CLK GPIO */
-    int ssi_csn;                   /**< SSI CSN GPIO */
-    uint32_t ssi_clk_hz;           /**< SSI 时钟频率 (Hz) */
+    spi_host_device_t host; /* 每个实例独占 SPI2_HOST 或 SPI3_HOST */
+    int do_gpio;
+    int clk_gpio;
+    int csn_gpio;
+    uint32_t clock_hz;
 } mt6701_config_t;
 
-mt6701_handle_t mt6701_init(mt6701_config_t *cfg);
-
-float mt6701_get_radians(mt6701_handle_t enc);
+/**
+ * @brief 初始化 MT6701 SSI 接口
+ *
+ * 使用 SPI mode 1：数据在 CLK 上升沿变化，在下降沿采样。
+ * CSN 空闲为高，每次读取 24 位帧时由 SPI 外设自动拉低。
+ * 实例只释放自己初始化的 SPI host；不复用已被其他设备占用的总线。
+ */
+mt6701_handle_t mt6701_init(const mt6701_config_t *cfg);
 
 /**
- * @brief 读取编码器的绝对机械角度，不应用软件零点偏移
+ * @brief 读取不带软件偏移的绝对机械角度
  *
- * 返回范围为 [0, 2π)，读取失败返回 -1。
+ * @return 范围 [0, 2π)；SPI 通信失败或磁场状态异常时返回 -1。
  */
-float mt6701_get_raw_radians(mt6701_handle_t enc);
+float mt6701_get_raw_radians(mt6701_handle_t encoder);
 
-float mt6701_get_degrees(mt6701_handle_t enc);
-
-void mt6701_set_zero(mt6701_handle_t enc);
-
-void mt6701_deinit(mt6701_handle_t enc);
+void mt6701_deinit(mt6701_handle_t encoder);
 
 #ifdef __cplusplus
 }

@@ -17,7 +17,6 @@
 *.log
 
 # Build artifacts and directories
-**/build/
 build/
 *.o
 *.a
@@ -76,8 +75,5 @@ Desktop.ini
 *.workspace # General workspace files, can be from various tools
 *.suo       # Visual Studio Solution User Options
 *.sln.docstates # Visual Studio
-
-
-build/
-
+# Local reference material; kept for development but excluded from commits.
 references/
