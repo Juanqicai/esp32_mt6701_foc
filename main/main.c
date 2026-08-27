@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include <math.h>
+#include <stdbool.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "driver/gpio.h"
@@ -9,11 +10,35 @@
 /* 仅使用 MT6701 位置反馈进行有感 FOC 换相。 */
 
 #define DT_MS          10
+#define DT_SEC         (0.001f * (float)DT_MS)
 #define POLE_PAIRS     7
-#define MOTOR_IQ       2.0f  /* FOC q 轴电压指令，增大可提高转矩 */
+#define MOTOR_IQ       4.0f  /* FOC q 轴电压指令，增大可提高转矩 */
+
+#define TWO_PI         (2.0f * (float)M_PI)
 
 #define PIN_ENABLE     1
 #define PIN_HIGH       39
+
+/* 将角度限制到 [0, 2π)，用于显示等需要固定范围的场景。 */
+static float wrap_angle_0_to_2pi(float angle)
+{
+    angle = fmodf(angle, TWO_PI);
+    if (angle < 0.0f) {
+        angle += TWO_PI;
+    }
+    return angle;
+}
+
+/* 处理 0/2π 回绕，返回相邻采样之间的最短角度变化。 */
+static float wrap_angle_delta(float delta)
+{
+    if (delta > (float)M_PI) {
+        delta -= TWO_PI;
+    } else if (delta < -(float)M_PI) {
+        delta += TWO_PI;
+    }
+    return delta;
+}
 
 void app_main(void)
 {
@@ -56,18 +81,33 @@ void app_main(void)
     mt6701_set_zero(enc);
 
     TickType_t last_wake = xTaskGetTickCount();
+    float previous_angle = 0.0f;
+    bool have_previous_angle = false;
 
     while (1) {
         float angle_mech = mt6701_get_radians(enc);
         if (angle_mech < 0.0f) {
             printf("MT6701 read failed\n");
             foc_stop(foc);
+            /* 读数中断后不使用跨故障期间的角度差计算转速。 */
+            have_previous_angle = false;
         } else {
             float angle_el = angle_mech * (float)POLE_PAIRS;
+            float speed_rpm = 0.0f;
+
+            if (have_previous_angle) {
+                float delta_angle = wrap_angle_delta(angle_mech - previous_angle);
+                speed_rpm = delta_angle / DT_SEC * 60.0f / TWO_PI;
+            }
+
+            previous_angle = angle_mech;
+            have_previous_angle = true;
+
             foc_run(foc, 0.0f, MOTOR_IQ, angle_el);
-            printf("encoder: %.1f deg, electrical: %.1f deg\n",
+            printf("encoder: %.1f deg, electrical: %.1f deg, speed: %.2f rpm\n",
                    angle_mech * 180.0f / (float)M_PI,
-                   angle_el * 180.0f / (float)M_PI);
+                   wrap_angle_0_to_2pi(angle_el) * 180.0f / (float)M_PI,
+                   speed_rpm);
         }
 
         vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(DT_MS));
