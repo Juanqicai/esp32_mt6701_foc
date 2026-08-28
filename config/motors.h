@@ -9,9 +9,34 @@
  * 仅在 1 号已配置且 startup.run=true 时运行；设为 0 可关闭调试序列。
  * 路径由 position.wrap_enabled 决定；默认允许跨零走最短路径。
  */
-#define MOTOR1_POSITION_DEBUG_ENABLED 0
+#define MOTOR1_POSITION_DEBUG_ENABLED 1
 #define MOTOR1_POSITION_DEBUG_INTERVAL_MS 1000
-static const double MOTOR1_POSITION_DEBUG_TARGETS_DEG[] = {0.0, 90.0, 180.0, 270.0};
+static const double MOTOR1_POSITION_DEBUG_TARGETS_DEG[] = {0,90.0};
+
+/* 独立的速度 PI 自动整定入口。设为 1 后，main 只校准指定电机并运行整定，
+ * 不启动正常位置/速度控制循环；结束后停机。必须轴可自由转动、有人监看且电源限流。
+ * 成功日志会给出建议写回 speed.kp 和 speed.ki 的值；本次调试结果不写 NVS。 */
+#define SPEED_AUTOTUNE_ENABLED 0
+#define SPEED_AUTOTUNE_MOTOR_INDEX 0
+#define SPEED_AUTOTUNE_MAX_VQ_V 6.0f
+#define SPEED_AUTOTUNE_MAX_SPEED_RPS 20.0f
+#define SPEED_AUTOTUNE_BREAKAWAY_START_V 0.01f
+#define SPEED_AUTOTUNE_BREAKAWAY_STEP_V 0.01f
+#define SPEED_AUTOTUNE_IDENTIFICATION_STEP_V 1.0f
+#define SPEED_AUTOTUNE_DWELL_MS 500
+#define SPEED_AUTOTUNE_SETTLE_MS 1500
+#define SPEED_AUTOTUNE_VALIDATION_MS 10000
+
+/* 独立的位置 P 外环整定入口；先完成并写回速度 PI，再设为 1。
+ * 自动在 0 与 step_degrees 之间往返，选择无明显超调且完成收敛的最大 P。 */
+#define POSITION_AUTOTUNE_ENABLED 0
+#define POSITION_AUTOTUNE_MOTOR_INDEX 0
+#define POSITION_AUTOTUNE_INITIAL_KP 3.0f
+#define POSITION_AUTOTUNE_MAXIMUM_KP 24.0f
+#define POSITION_AUTOTUNE_KP_MULTIPLIER 1.5f
+#define POSITION_AUTOTUNE_STEP_DEGREES 90.0f
+#define POSITION_AUTOTUNE_SETTLE_TIMEOUT_MS 2500
+#define POSITION_AUTOTUNE_SETTLE_HOLD_MS 100
 
 /* MT6701 单圈绝对位置遥测：通过 ESP-IDF 控制台 UART0（115200 baud）输出。
  * 每行格式：MT6701_ABS,<motor>,count=<0..16383>,deg=<0..360)。
@@ -56,18 +81,18 @@ static const motor_config_t MOTOR_CONFIGS[] = {
         .speed_window_ms = 1000,
         /* 待实机整定的速度环初值。 */
         .speed = {
-            .kp = 1.0f,
-            .ki = 2.0f,
-            .voltage_limit_v = 5.0f,
+            .kp = 0.3f,
+            .ki = 13.51f,
+            .voltage_limit_v = 6.0f,
             .max_speed_rps = 20.0f, /* D13 SSI 兼容补丁：1 ms 下勿超过 31.25 rps；改周期须重算。 */
-            .acceleration_rps2 = 2.0f,
+            .acceleration_rps2 = 20.0f,
             .filter_time_s = 0.01f,
             .max_sample_interval_ms = 20,
         },
         .position = {
             .wrap_enabled = true,
             .kp = 3.0f,
-            .max_speed_rps = 1.0f,
+            .max_speed_rps = 10.0f,
             .tolerance_deg = 0.5f,
         },
         .startup = {
@@ -119,8 +144,8 @@ static const motor_config_t MOTOR_CONFIGS[] = {
         },
         .position = {
             .wrap_enabled = true,
-            .kp = 3.0f,
-            .max_speed_rps = 1.0f,
+            .kp = 12.288f,
+            .max_speed_rps = 5.0f,
             .tolerance_deg = 0.5f,
         },
         .startup = {

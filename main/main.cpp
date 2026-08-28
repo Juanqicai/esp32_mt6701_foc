@@ -11,6 +11,7 @@
 
 #include "Motor.hpp"
 #include "motors.h"
+#include "speed_autotune.hpp"
 
 static const char *TAG = "app";
 
@@ -130,6 +131,78 @@ extern "C" void app_main(void)
     }
     if (active_count == 0) {
         ESP_LOGI(TAG, "no motors configured in config/motors.h");
+        return;
+    }
+
+    if (SPEED_AUTOTUNE_ENABLED) {
+        constexpr size_t motor_index = static_cast<size_t>(SPEED_AUTOTUNE_MOTOR_INDEX);
+        const auto stop_all_for_autotune = [&motors]() {
+            for (const auto& motor : motors) {
+                if (motor) motor->stop();
+            }
+        };
+        if (motor_index >= motors.size() || !motors[motor_index]) {
+            ESP_LOGE(TAG, "speed autotune motor index %u is not configured",
+                     static_cast<unsigned>(motor_index));
+            stop_all_for_autotune();
+            return;
+        }
+
+        /* 调试入口只校准被选中的电机；其他实例保持已初始化、未使能状态。 */
+        esp_err_t error = motors[motor_index]->calibrate();
+        if (error != ESP_OK) {
+            ESP_LOGE(TAG, "%s autotune calibration failed: %s", motors[motor_index]->name(),
+                     esp_err_to_name(error));
+            stop_all_for_autotune();
+            return;
+        }
+        const SpeedAutotuneConfig autotune_config{
+            .max_vq_v = SPEED_AUTOTUNE_MAX_VQ_V,
+            .max_speed_rps = SPEED_AUTOTUNE_MAX_SPEED_RPS,
+            .breakaway_start_v = SPEED_AUTOTUNE_BREAKAWAY_START_V,
+            .breakaway_step_v = SPEED_AUTOTUNE_BREAKAWAY_STEP_V,
+            .identification_step_v = SPEED_AUTOTUNE_IDENTIFICATION_STEP_V,
+            .dwell_ms = SPEED_AUTOTUNE_DWELL_MS,
+            .settle_ms = SPEED_AUTOTUNE_SETTLE_MS,
+            .validation_ms = SPEED_AUTOTUNE_VALIDATION_MS,
+        };
+        error = speed_autotune_run(*motors[motor_index], period_ticks, autotune_config);
+        stop_all_for_autotune();
+        ESP_LOGI(TAG, "speed autotune finished: %s", esp_err_to_name(error));
+        return;
+    }
+
+    if (POSITION_AUTOTUNE_ENABLED) {
+        constexpr size_t motor_index = static_cast<size_t>(POSITION_AUTOTUNE_MOTOR_INDEX);
+        const auto stop_all_for_autotune = [&motors]() {
+            for (const auto& motor : motors) {
+                if (motor) motor->stop();
+            }
+        };
+        if (motor_index >= motors.size() || !motors[motor_index]) {
+            ESP_LOGE(TAG, "position autotune motor index %u is not configured",
+                     static_cast<unsigned>(motor_index));
+            stop_all_for_autotune();
+            return;
+        }
+        esp_err_t error = motors[motor_index]->calibrate();
+        if (error != ESP_OK) {
+            ESP_LOGE(TAG, "%s position autotune calibration failed: %s",
+                     motors[motor_index]->name(), esp_err_to_name(error));
+            stop_all_for_autotune();
+            return;
+        }
+        const PositionAutotuneConfig autotune_config{
+            .initial_kp = POSITION_AUTOTUNE_INITIAL_KP,
+            .maximum_kp = POSITION_AUTOTUNE_MAXIMUM_KP,
+            .kp_multiplier = POSITION_AUTOTUNE_KP_MULTIPLIER,
+            .step_degrees = POSITION_AUTOTUNE_STEP_DEGREES,
+            .settle_timeout_ms = POSITION_AUTOTUNE_SETTLE_TIMEOUT_MS,
+            .settle_hold_ms = POSITION_AUTOTUNE_SETTLE_HOLD_MS,
+        };
+        error = position_autotune_run(*motors[motor_index], period_ticks, autotune_config);
+        stop_all_for_autotune();
+        ESP_LOGI(TAG, "position autotune finished: %s", esp_err_to_name(error));
         return;
     }
 

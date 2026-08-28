@@ -451,6 +451,33 @@ esp_err_t motor_set_speed(motor_handle_t motor, float speed_rps)
     return ESP_OK;
 }
 
+esp_err_t motor_set_speed_gains(motor_handle_t motor, float kp, float ki)
+{
+    if (!motor || !isfinite(kp) || kp <= 0.0f || !isfinite(ki) || ki < 0.0f) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!motor->state.calibrated || motor->state.fault != ESP_OK) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    motor->config.speed.kp = kp;
+    motor->config.speed.ki = ki;
+    motor->speed_integral_v = 0.0f;
+    return ESP_OK;
+}
+
+esp_err_t motor_set_position_gain(motor_handle_t motor, float kp)
+{
+    if (!motor || !isfinite(kp) || kp <= 0.0f) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!motor->state.calibrated || motor->state.fault != ESP_OK) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    motor->config.position.kp = kp;
+    motor->speed_integral_v = 0.0f;
+    return ESP_OK;
+}
+
 esp_err_t motor_set_direction(motor_handle_t motor, motor_direction_t direction)
 {
     if (!motor || (direction != MOTOR_DIRECTION_FORWARD &&

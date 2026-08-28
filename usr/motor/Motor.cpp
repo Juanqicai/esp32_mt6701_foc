@@ -61,6 +61,16 @@ esp_err_t Motor::setSpeed(float rps)
     return handle_ ? motor_set_speed(handle_, rps) : ESP_ERR_INVALID_STATE;
 }
 
+esp_err_t Motor::setSpeedGains(float kp, float ki)
+{
+    return handle_ ? motor_set_speed_gains(handle_, kp, ki) : ESP_ERR_INVALID_STATE;
+}
+
+esp_err_t Motor::setPositionGain(float kp)
+{
+    return handle_ ? motor_set_position_gain(handle_, kp) : ESP_ERR_INVALID_STATE;
+}
+
 esp_err_t Motor::setDirection(Direction direction)
 {
     return handle_ ? motor_set_direction(handle_, direction) : ESP_ERR_INVALID_STATE;

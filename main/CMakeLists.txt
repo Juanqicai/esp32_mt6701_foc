@@ -1,4 +1,5 @@
 idf_component_register(SRCS "main.cpp"
+                            "speed_autotune.cpp"
                             "../usr/motor/Motor.cpp"
                             "../usr/motor/motor.c"
                             "../usr/foc/esp32_s3_foc.c"

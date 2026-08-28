@@ -26,6 +26,8 @@ public:
     esp_err_t calibrate();
     esp_err_t start();           // 应用 config.startup；不会偷偷校准或创建后台任务
     esp_err_t setSpeed(float rps);
+    esp_err_t setSpeedGains(float kp, float ki);
+    esp_err_t setPositionGain(float kp);
     esp_err_t setPosition(double degrees); // 机械角度；路径和范围由 position.wrap_enabled 决定
     esp_err_t setDirection(Direction direction);
     esp_err_t setVq(float volts);

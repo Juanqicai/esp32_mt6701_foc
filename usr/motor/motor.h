@@ -135,6 +135,14 @@ esp_err_t motor_set_vq(motor_handle_t motor, float vq_v);
  */
 esp_err_t motor_set_speed(motor_handle_t motor, float speed_rps);
 
+/* 仅修改运行时速度 PI 增益；用于安全验证后的自动整定结果。
+ * 不写入 NVS，也不改变编译期 config/motors.h 默认值。 */
+esp_err_t motor_set_speed_gains(motor_handle_t motor, float kp, float ki);
+
+/* 仅修改运行时位置 P 增益；用于安全验证后的自动整定结果。
+ * 不写入 NVS，也不改变编译期 config/motors.h 默认值。 */
+esp_err_t motor_set_position_gain(motor_handle_t motor, float kp);
+
 /*
  * 设置机械位置（度），切换到位置闭环并允许输出，校准位置为 0°。
  * wrap_enabled=true：目标取模到 [0, 360)，按最近采样位置选择最短路径。
