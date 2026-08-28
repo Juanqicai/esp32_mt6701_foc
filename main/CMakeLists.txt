@@ -1,4 +1,5 @@
 idf_component_register(SRCS "main.cpp"
+                            "open_loop_test.cpp"
                             "speed_autotune.cpp"
                             "../usr/motor/Motor.cpp"
                             "../usr/motor/motor.c"

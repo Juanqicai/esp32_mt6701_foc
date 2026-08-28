@@ -11,6 +11,22 @@ extern "C" {
 
 typedef struct mt6701_handle_s *mt6701_handle_t;
 
+/* 只观察现有采样，不改变返回值、D13 修正或故障处理。 */
+typedef enum {
+    MT6701_ANOMALY_ANGLE_JUMP,       /* 修正前与上次采纳角度的最短差 > 45 deg。 */
+    MT6701_ANOMALY_TRANSFER_FAILED,
+    MT6701_ANOMALY_MAGNETIC_STATUS,
+} mt6701_anomaly_t;
+
+typedef void (*mt6701_anomaly_callback_t)(mt6701_handle_t encoder,
+                                         mt6701_anomaly_t anomaly, void *context);
+
+/* 全局诊断观察者，覆盖所有实例及校准阶段。只可在没有采样正在执行时设置；
+ * callback 在采样调用者任务中执行，不得阻塞、打印、重入驱动或保存 encoder。
+ * callback/context 必须保持有效；传 NULL 可取消。未设置时不报告事件。
+ */
+void mt6701_set_anomaly_callback(mt6701_anomaly_callback_t callback, void *context);
+
 /* 最近 SSI 帧诊断使用固定长度环形缓冲；不在采样路径打印。 */
 #define MT6701_DIAGNOSTIC_FRAME_COUNT 8u
 

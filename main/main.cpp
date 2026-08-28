@@ -8,10 +8,12 @@
  */
 
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <memory>
 #include <new>
 
+#include "driver/gpio.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -20,9 +22,82 @@
 
 #include "Motor.hpp"
 #include "motors.h"
+#include "open_loop_test.hpp"
 #include "speed_autotune.hpp"
 
+#if OPEN_LOOP_TEST_ENABLED
+extern "C" void app_main(void)
+{
+    // 独立入口；无论成功或失败都返回，不进入原来的闭环、校准或 GPIO48 诊断任务。
+    const OpenLoopTestConfig test{
+        .voltage_v = OPEN_LOOP_TEST_VOLTAGE_V,
+        .speed_rps = OPEN_LOOP_TEST_SPEED_RPS,
+        .rotate_ms = OPEN_LOOP_TEST_ROTATE_MS,
+    };
+    (void)open_loop_test_run(MOTOR_CONFIGS[0], test, pdMS_TO_TICKS(MOTOR_CONTROL_PERIOD_MS));
+}
+#else
 static const char *TAG = "app";
+
+/* 静默异常指示：SSI 采样路径只置原子标志，GPIO 仅由定时任务更新。
+ * 从电机初始化前开始生效；每次异常高电平约 500 ms，连续异常延长高电平。
+ * 不新增 SSI 读取、不打印、不在控制任务中延时，也不改变角度/控制算法。
+ */
+static constexpr uint64_t kGpio48PollIntervalUs = 10000;
+static constexpr int64_t kGpio48AnomalyHoldUs = 500000;
+static std::atomic<bool> gpio48_anomaly_pending{false};
+static esp_timer_handle_t gpio48_timer = nullptr;
+static uint32_t gpio48_level = 0;
+static int64_t gpio48_high_until_us = 0; // 只由 esp_timer 任务读写。
+
+static void gpio48_encoder_anomaly(mt6701_handle_t, mt6701_anomaly_t, void *)
+{
+    gpio48_anomaly_pending.store(true, std::memory_order_relaxed);
+}
+
+static void gpio48_indicator_callback(void *)
+{
+    const int64_t now_us = esp_timer_get_time();
+    if (gpio48_anomaly_pending.exchange(false, std::memory_order_relaxed)) {
+        gpio48_high_until_us = now_us + kGpio48AnomalyHoldUs;
+    }
+    const uint32_t level = now_us < gpio48_high_until_us ? 1u : 0u;
+    if (level != gpio48_level) {
+        (void)gpio_set_level(GPIO_NUM_48, level);
+        gpio48_level = level;
+    }
+}
+
+static esp_err_t start_gpio48_anomaly_indicator()
+{
+    esp_err_t error = gpio_reset_pin(GPIO_NUM_48);
+    if (error != ESP_OK) return error;
+    error = gpio_set_level(GPIO_NUM_48, 0);
+    if (error != ESP_OK) return error;
+    error = gpio_set_direction(GPIO_NUM_48, GPIO_MODE_OUTPUT);
+    if (error != ESP_OK) return error;
+
+    const esp_timer_create_args_t timer_args = {
+        .callback = gpio48_indicator_callback,
+        .arg = nullptr,
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = "gpio48_anomaly",
+        .skip_unhandled_events = true,
+    };
+    error = esp_timer_create(&timer_args, &gpio48_timer);
+    if (error != ESP_OK) return error;
+    error = esp_timer_start_periodic(gpio48_timer, kGpio48PollIntervalUs);
+    if (error != ESP_OK) {
+        (void)esp_timer_delete(gpio48_timer);
+        gpio48_timer = nullptr;
+    } else {
+        mt6701_set_anomaly_callback(gpio48_encoder_anomaly, nullptr);
+    }
+    return error;
+}
+
+/* ESP-IDF 任务栈大小以字节计；为诊断/遥测的浮点日志格式化预留空间。 */
+static constexpr uint32_t kMt6701LogTaskStackBytes = 4096;
 
 struct Mt6701PositionSample {
     const char *motor_name;
@@ -101,6 +176,11 @@ static void mt6701_uart_telemetry_task(void *argument)
 
 extern "C" void app_main(void)
 {
+    /* 先注册指示器；校准内的 SSI 异常也可见，停机返回后脉冲仍正常结束。 */
+    if (start_gpio48_anomaly_indicator() != ESP_OK) {
+        return;
+    }
+
     const TickType_t period_ticks = pdMS_TO_TICKS(MOTOR_CONTROL_PERIOD_MS);
     if (period_ticks == 0) {
         ESP_LOGE(TAG, "set CONFIG_FREERTOS_HZ=1000 for the 1 ms control loop");
@@ -246,13 +326,16 @@ extern "C" void app_main(void)
     size_t position_debug_step = 0;
     int64_t next_position_debug_us = esp_timer_get_time();
     int64_t next_absolute_position_uart_us = esp_timer_get_time();
-    QueueHandle_t zero_cross_diagnostic_queue = xQueueCreate(4, sizeof(ZeroCrossDiagnosticSample));
-    if (!zero_cross_diagnostic_queue ||
-        xTaskCreate(mt6701_zero_cross_diagnostic_task, "mt6701_diag", 3072,
-                    zero_cross_diagnostic_queue, tskIDLE_PRIORITY, nullptr) != pdPASS) {
-        ESP_LOGE(TAG, "failed to create MT6701 zero-cross diagnostic task");
-        stop_all();
-        return;
+    QueueHandle_t zero_cross_diagnostic_queue = nullptr;
+    if (MT6701_ZERO_CROSS_DIAGNOSTIC_UART_ENABLED) {
+        zero_cross_diagnostic_queue = xQueueCreate(4, sizeof(ZeroCrossDiagnosticSample));
+        if (!zero_cross_diagnostic_queue ||
+            xTaskCreate(mt6701_zero_cross_diagnostic_task, "mt6701_diag", kMt6701LogTaskStackBytes,
+                        zero_cross_diagnostic_queue, tskIDLE_PRIORITY, nullptr) != pdPASS) {
+            ESP_LOGE(TAG, "failed to create MT6701 zero-cross diagnostic task");
+            stop_all();
+            return;
+        }
     }
     std::array<uint32_t, MOTOR_CONFIG_COUNT> last_zero_cross_diagnostic_sequence{};
 
@@ -260,7 +343,7 @@ extern "C" void app_main(void)
     if (MT6701_ABSOLUTE_POSITION_UART_ENABLED) {
         telemetry_queue = xQueueCreate(8, sizeof(Mt6701PositionSample));
         if (!telemetry_queue ||
-            xTaskCreate(mt6701_uart_telemetry_task, "mt6701_uart", 2048, telemetry_queue,
+            xTaskCreate(mt6701_uart_telemetry_task, "mt6701_uart", kMt6701LogTaskStackBytes, telemetry_queue,
                         tskIDLE_PRIORITY, nullptr) != pdPASS) {
             ESP_LOGE(TAG, "failed to create MT6701 UART telemetry task");
             stop_all();
@@ -310,16 +393,18 @@ extern "C" void app_main(void)
         }
 
         /* 以下仅投递诊断快照，队列满时丢弃，不影响 1 ms 控制。 */
-        for (size_t i = 0; i < motors.size(); ++i) {
-            if (!motors[i]) continue;
-            Motor::ZeroCrossDiagnostic diagnostic{};
-            if (motors[i]->getZeroCrossDiagnostic(diagnostic) == ESP_OK &&
-                diagnostic.sequence != 0 &&
-                diagnostic.sequence != last_zero_cross_diagnostic_sequence[i]) {
-                last_zero_cross_diagnostic_sequence[i] = diagnostic.sequence;
-                const ZeroCrossDiagnosticSample sample{motors[i]->name(), diagnostic};
-                /* 队列满时丢弃诊断快照，控制任务绝不等待串口。 */
-                (void)xQueueSend(zero_cross_diagnostic_queue, &sample, 0);
+        if (zero_cross_diagnostic_queue) {
+            for (size_t i = 0; i < motors.size(); ++i) {
+                if (!motors[i]) continue;
+                Motor::ZeroCrossDiagnostic diagnostic{};
+                if (motors[i]->getZeroCrossDiagnostic(diagnostic) == ESP_OK &&
+                    diagnostic.sequence != 0 &&
+                    diagnostic.sequence != last_zero_cross_diagnostic_sequence[i]) {
+                    last_zero_cross_diagnostic_sequence[i] = diagnostic.sequence;
+                    const ZeroCrossDiagnosticSample sample{motors[i]->name(), diagnostic};
+                    /* 队列满时丢弃诊断快照，控制任务绝不等待串口。 */
+                    (void)xQueueSend(zero_cross_diagnostic_queue, &sample, 0);
+                }
             }
         }
 
@@ -350,3 +435,4 @@ extern "C" void app_main(void)
         }
     }
 }
+#endif // OPEN_LOOP_TEST_ENABLED
