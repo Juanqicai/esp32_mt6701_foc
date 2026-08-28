@@ -58,6 +58,7 @@ typedef struct {
     mt6701_config_t encoder;
     int enable_gpio;                    /* 高电平使能驱动器 */
     uint32_t pole_pairs;
+    float encoder_angle_scale;          /* 编码器角到实际转子机械角的比例。 */
     float align_voltage_v;
     uint32_t align_hold_ms;
     uint32_t direction_scan_steps;

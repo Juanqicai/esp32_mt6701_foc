@@ -9,14 +9,14 @@
  * 仅在 1 号已配置且 startup.run=true 时运行；设为 0 可关闭调试序列。
  * 路径由 position.wrap_enabled 决定；默认允许跨零走最短路径。
  */
-#define MOTOR1_POSITION_DEBUG_ENABLED 1
+#define MOTOR1_POSITION_DEBUG_ENABLED 0
 #define MOTOR1_POSITION_DEBUG_INTERVAL_MS 1000
 static const double MOTOR1_POSITION_DEBUG_TARGETS_DEG[] = {0,90.0};
 
 /* 独立的速度 PI 自动整定入口。设为 1 后，main 只校准指定电机并运行整定，
  * 不启动正常位置/速度控制循环；结束后停机。必须轴可自由转动、有人监看且电源限流。
  * 成功日志会给出建议写回 speed.kp 和 speed.ki 的值；本次调试结果不写 NVS。 */
-#define SPEED_AUTOTUNE_ENABLED 0
+#define SPEED_AUTOTUNE_ENABLED 1
 #define SPEED_AUTOTUNE_MOTOR_INDEX 0
 #define SPEED_AUTOTUNE_MAX_VQ_V 6.0f
 #define SPEED_AUTOTUNE_MAX_SPEED_RPS 20.0f
@@ -72,7 +72,8 @@ static const motor_config_t MOTOR_CONFIGS[] = {
             .use_software_ssi = false, /* 软件 SSI 诊断失败；默认恢复硬件 SPI Mode 1。 */
         },
         .enable_gpio = 1,
-        .pole_pairs = 14,
+        .pole_pairs = 7,
+        .encoder_angle_scale = 2.0f,
         .align_voltage_v = 3.0f,
         .align_hold_ms = 700,
         .direction_scan_steps = 500,
@@ -127,6 +128,7 @@ static const motor_config_t MOTOR_CONFIGS[] = {
         },
         .enable_gpio = -1,
         .pole_pairs = 14,
+        .encoder_angle_scale = 1.0f,
         .align_voltage_v = 3.0f,
         .align_hold_ms = 700,
         .direction_scan_steps = 500,

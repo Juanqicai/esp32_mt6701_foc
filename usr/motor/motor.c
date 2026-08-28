@@ -1,5 +1,4 @@
 #include "motor.h"
-
 #include <math.h>
 #include <stdlib.h>
 
@@ -128,6 +127,7 @@ static bool config_is_valid(const motor_config_t *config)
 {
     if (!config || !config->configured || !config->name || !config->name[0] ||
         config->pole_pairs == 0 ||
+        !isfinite(config->encoder_angle_scale) || config->encoder_angle_scale <= 0.0f ||
         !isfinite(config->align_voltage_v) || config->align_voltage_v <= 0.0f ||
         !isfinite(config->foc.dc_bus_voltage) || config->foc.dc_bus_voltage <= 0.0f ||
         config->foc.pwm_freq_hz == 0 || config->foc.pwm_resolution_bits == 0 ||
@@ -368,7 +368,7 @@ esp_err_t motor_calibrate(motor_handle_t motor)
     }
     double end_angle = tracker.continuous;
 
-    float moved = (float)fabs(middle_angle - end_angle);
+    float moved = (float)(fabs(middle_angle - end_angle) * config->encoder_angle_scale);
     float expected = TWO_PI / (float)config->pole_pairs;
     ESP_LOGI(config->name, "calibration: moved %.3f rad, expected %.3f rad, estimated pole pairs %.2f",
              moved, expected, moved > 0.001f ? TWO_PI / moved : 0.0f);
@@ -387,7 +387,7 @@ esp_err_t motor_calibrate(motor_handle_t motor)
     }
 
     /* Uq 在 270° 输入角时沿 alpha 轴吸合转子，此处读数对应转子 d 轴零点。 */
-    float zero = wrap_angle((float)direction * (float)config->pole_pairs * tracker.previous);
+    float zero = wrap_angle((float)direction * (float)config->pole_pairs * config->encoder_angle_scale * tracker.previous);
     motor_stop(motor);
     motor->state = (motor_state_t){
         .calibrated = true,
@@ -627,15 +627,18 @@ esp_err_t motor_update(motor_handle_t motor)
     state->encoder_angle_rad = motor->tracker.previous;
     state->electrical_angle_rad = wrap_angle(
         (float)state->sensor_direction * (float)motor->config.pole_pairs
-        * state->encoder_angle_rad - state->electrical_zero_rad);
-    state->position_rad = motor->tracker.continuous - motor->position_origin;
+        * state->encoder_angle_rad * motor->config.encoder_angle_scale - state->electrical_zero_rad);
+    state->position_rad = (motor->tracker.continuous - motor->position_origin)
+                       * motor->config.encoder_angle_scale;
     state->position_deg = (double)state->sensor_direction * state->position_rad * (180.0 / M_PI);
 
     /* 所有采样的位移都累计，打印/读取状态不影响速度计算。 */
-    motor->speed_angle_sum += motor->tracker.continuous - previous_angle;
+    motor->speed_angle_sum += (motor->tracker.continuous - previous_angle)
+                              * motor->config.encoder_angle_scale;
     motor->speed_time_sum_us += elapsed_us;
     motor->previous_sample_us = now_us;
-    motor->fast_speed_angle_sum += motor->tracker.continuous - previous_angle;
+    motor->fast_speed_angle_sum += (motor->tracker.continuous - previous_angle)
+                                  * motor->config.encoder_angle_scale;
     if (elapsed_us > 0) {
         float dt_s = (float)elapsed_us / 1000000.0f;
         float measured_rps = (float)(state->sensor_direction * motor->fast_speed_angle_sum
