@@ -9,14 +9,14 @@
  * 仅在 1 号已配置且 startup.run=true 时运行；设为 0 可关闭调试序列。
  * 路径由 position.wrap_enabled 决定；默认允许跨零走最短路径。
  */
-#define MOTOR1_POSITION_DEBUG_ENABLED 0
-#define MOTOR1_POSITION_DEBUG_INTERVAL_MS 1000
-static const double MOTOR1_POSITION_DEBUG_TARGETS_DEG[] = {0,90.0};
+#define MOTOR1_POSITION_DEBUG_ENABLED 1
+#define MOTOR1_POSITION_DEBUG_INTERVAL_MS 750
+static const double MOTOR1_POSITION_DEBUG_TARGETS_DEG[] = {0.0, 90.0, 180.0, 270.0, 0.0, 180.0, 0.0, 270.0, 180.0, 90.0,};
 
 /* 独立的速度 PI 自动整定入口。设为 1 后，main 只校准指定电机并运行整定，
  * 不启动正常位置/速度控制循环；结束后停机。必须轴可自由转动、有人监看且电源限流。
  * 成功日志会给出建议写回 speed.kp 和 speed.ki 的值；本次调试结果不写 NVS。 */
-#define SPEED_AUTOTUNE_ENABLED 1
+#define SPEED_AUTOTUNE_ENABLED 0
 #define SPEED_AUTOTUNE_MOTOR_INDEX 0
 #define SPEED_AUTOTUNE_MAX_VQ_V 6.0f
 #define SPEED_AUTOTUNE_MAX_SPEED_RPS 20.0f
@@ -74,16 +74,17 @@ static const motor_config_t MOTOR_CONFIGS[] = {
         .enable_gpio = 1,
         .pole_pairs = 7,
         .encoder_angle_scale = 2.0f,
+        .position_zero_offset_deg = 0.0, /* -1: 校准结束位置作为零点，0-359设定绝对位置 */
         .align_voltage_v = 3.0f,
         .align_hold_ms = 700,
         .direction_scan_steps = 500,
         .direction_scan_step_ms = 2,
         .calibration_tolerance = 0.25f,
         .speed_window_ms = 1000,
-        /* 待实机整定的速度环初值。 */
+        /* 整定的速度环。 */
         .speed = {
-            .kp = 0.3f,
-            .ki = 13.51f,
+            .kp = 0.110f,
+            .ki = 6.913f,
             .voltage_limit_v = 6.0f,
             .max_speed_rps = 20.0f, /* D13 SSI 兼容补丁：1 ms 下勿超过 31.25 rps；改周期须重算。 */
             .acceleration_rps2 = 20.0f,
@@ -92,7 +93,7 @@ static const motor_config_t MOTOR_CONFIGS[] = {
         },
         .position = {
             .wrap_enabled = true,
-            .kp = 3.0f,
+            .kp = 14.188f,
             .max_speed_rps = 10.0f,
             .tolerance_deg = 0.5f,
         },
@@ -129,6 +130,7 @@ static const motor_config_t MOTOR_CONFIGS[] = {
         .enable_gpio = -1,
         .pole_pairs = 14,
         .encoder_angle_scale = 1.0f,
+        .position_zero_offset_deg = -1.0,
         .align_voltage_v = 3.0f,
         .align_hold_ms = 700,
         .direction_scan_steps = 500,

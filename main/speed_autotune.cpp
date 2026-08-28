@@ -255,12 +255,16 @@ esp_err_t speed_autotune_run(Motor& motor, TickType_t control_period_ticks,
     if (error != ESP_OK) {
         return fail(error);
     }
+    ESP_LOGI(kTag, "%s identification base: Vq=%.3f V mean=%.4f peak=%.4f rps",
+             motor.name(), base_vq_v, base.mean_speed_rps, base.peak_speed_rps);
     PhaseResult stepped{};
     error = run_vq_phase(motor, control_period_ticks, step_vq_v, config.settle_ms,
                          maximum_speed_rps, true, stepped);
     if (error != ESP_OK) {
         return fail(error);
     }
+    ESP_LOGI(kTag, "%s identification step: Vq=%.3f V mean=%.4f peak=%.4f rps",
+             motor.name(), step_vq_v, stepped.mean_speed_rps, stepped.peak_speed_rps);
     const float voltage_step_v = step_vq_v - base_vq_v;
     const float speed_step_rps = stepped.mean_speed_rps - base.mean_speed_rps;
     const float plant_gain = speed_step_rps / voltage_step_v;
@@ -269,6 +273,8 @@ esp_err_t speed_autotune_run(Motor& motor, TickType_t control_period_ticks,
                  motor.name(), plant_gain);
         return fail(ESP_FAIL);
     }
+    ESP_LOGI(kTag, "%s identification delta: dVq=%.3f V dspeed=%.4f rps K=%.4f rps/V",
+             motor.name(), voltage_step_v, speed_step_rps, plant_gain);
 
     error = run_vq_phase(motor, control_period_ticks, base_vq_v, config.settle_ms,
                          maximum_speed_rps, true, phase);
@@ -288,6 +294,10 @@ esp_err_t speed_autotune_run(Motor& motor, TickType_t control_period_ticks,
     const float filter_s = std::max({0.015f, 1.5f * delay_s, 0.5f * time_constant_s});
     const float kp = time_constant_s / (plant_gain * (filter_s + delay_s));
     const float ki = kp / time_constant_s;
+    ESP_LOGI(kTag, "%s model: delay=%.4f s rise63=%.4f s tau=%.4f s filter=%.4f s",
+             motor.name(), delay_s, rise_63_s, time_constant_s, filter_s);
+    ESP_LOGI(kTag, "%s candidate gains: kp=%.5f ki=%.5f",
+             motor.name(), kp, ki);
     if (!std::isfinite(kp) || !std::isfinite(ki) || kp <= 0.0f || ki < 0.0f ||
         kp > 20.0f || ki > 200.0f) {
         ESP_LOGE(kTag, "%s generated unsafe gains kp=%.4f ki=%.4f",
@@ -316,6 +326,9 @@ esp_err_t speed_autotune_run(Motor& motor, TickType_t control_period_ticks,
     const float final_error_rps = std::fabs(validation.mean_speed_rps - target_rps);
     const float permitted_error_rps = std::max(0.05f, target_rps * 0.20f);
     const float permitted_peak_rps = target_rps * 1.25f + 0.05f;
+    ESP_LOGI(kTag, "%s validation: target=%.4f mean=%.4f peak=%.4f error=%.4f rps",
+             motor.name(), target_rps, validation.mean_speed_rps,
+             validation.peak_speed_rps, final_error_rps);
     if (final_error_rps > permitted_error_rps || validation.peak_speed_rps > permitted_peak_rps) {
         ESP_LOGE(kTag, "%s validation target=%.3f mean=%.3f peak=%.3f",
                  motor.name(), target_rps, validation.mean_speed_rps,

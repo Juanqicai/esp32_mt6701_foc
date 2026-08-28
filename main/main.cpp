@@ -1,3 +1,12 @@
+/*
+ * 应用入口与控制任务。
+ *
+ * app_main() 负责创建和校准电机、启动正常运行，并以 MOTOR_CONTROL_PERIOD_MS
+ * 为周期执行应用层指令和 Motor::update()。业务逻辑应写在主循环中标注的
+ *“用户业务逻辑插入点”，不要修改遥测/诊断任务来实现运动控制。
+ * Motor::update() 必须保持约 1 ms 调用一次；主循环中不得加入长时间阻塞。
+ */
+
 #include <array>
 #include <cmath>
 #include <memory>
@@ -264,7 +273,14 @@ extern "C" void app_main(void)
      */
     TickType_t last_wake = xTaskGetTickCount();
     while (true) {
+        /* 固定周期唤醒；不要在循环中使用长时间 vTaskDelay 或阻塞式打印。 */
         vTaskDelayUntil(&last_wake, period_ticks);
+
+        /* ===== 逻辑插入点 =====
+         * 在这里根据状态机、定时器或外部输入调用 setPosition()/setSpeed()/setVq()。
+         * 指令只负责更新目标，真正的采样、位置 P、速度 PI 和 FOC 在下方 update() 中执行。
+         * 如果启用了 position_debug_enabled，调试序列会覆盖 motor1 的位置目标。
+         */
         if (position_debug_enabled) {
             int64_t now_us = esp_timer_get_time();
             if (now_us >= next_position_debug_us) {
@@ -280,6 +296,7 @@ extern "C" void app_main(void)
                 next_position_debug_us = now_us + position_debug_interval_us;
             }
         }
+        /* 每个已配置电机必须每周期更新一次；此调用不能被跳过。 */
         for (const auto& motor : motors) {
             if (!motor) continue;
             esp_err_t error = motor->update();
@@ -292,6 +309,7 @@ extern "C" void app_main(void)
             }
         }
 
+        /* 以下仅投递诊断快照，队列满时丢弃，不影响 1 ms 控制。 */
         for (size_t i = 0; i < motors.size(); ++i) {
             if (!motors[i]) continue;
             Motor::ZeroCrossDiagnostic diagnostic{};
@@ -305,7 +323,9 @@ extern "C" void app_main(void)
             }
         }
 
-        /* 只将 update() 刚采样的原始单圈角度放入队列，不额外读取 SSI/SPI，
+        /* 遥测只读取 update() 刚采样的缓存，不额外访问 SSI/SPI；
+         * UART 发送在低优先级任务中执行，不阻塞 FOC 控制任务。
+         * 只将 update() 刚采样的原始单圈角度放入队列，不额外读取 SSI/SPI，
          * 也不在此 1 ms FOC 任务中等待 UART。
          */
         if (telemetry_queue) {

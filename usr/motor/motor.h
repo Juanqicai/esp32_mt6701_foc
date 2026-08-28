@@ -59,6 +59,7 @@ typedef struct {
     int enable_gpio;                    /* 高电平使能驱动器 */
     uint32_t pole_pairs;
     float encoder_angle_scale;          /* 编码器角到实际转子机械角的比例。 */
+    double position_zero_offset_deg;    /* 机械绝对零点；-1 使用校准结束位置，0..360 为编码器机械角。 */
     float align_voltage_v;
     uint32_t align_hold_ms;
     uint32_t direction_scan_steps;

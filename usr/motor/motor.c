@@ -128,6 +128,7 @@ static bool config_is_valid(const motor_config_t *config)
     if (!config || !config->configured || !config->name || !config->name[0] ||
         config->pole_pairs == 0 ||
         !isfinite(config->encoder_angle_scale) || config->encoder_angle_scale <= 0.0f ||
+        !isfinite(config->position_zero_offset_deg) || (config->position_zero_offset_deg < -1.0 || config->position_zero_offset_deg >= 360.0) ||
         !isfinite(config->align_voltage_v) || config->align_voltage_v <= 0.0f ||
         !isfinite(config->foc.dc_bus_voltage) || config->foc.dc_bus_voltage <= 0.0f ||
         config->foc.pwm_freq_hz == 0 || config->foc.pwm_resolution_bits == 0 ||
@@ -398,7 +399,17 @@ esp_err_t motor_calibrate(motor_handle_t motor)
         .vq_limit_v = motor->state.vq_limit_v,
     };
     motor->tracker = tracker;
-    motor->position_origin = tracker.continuous;
+    if (config->position_zero_offset_deg < 0.0) {
+        motor->position_origin = tracker.continuous;
+    } else {
+        const double current_abs_deg = (double)direction * tracker.continuous
+                                     * (double)config->encoder_angle_scale * (180.0 / M_PI);
+        const double relative_deg = wrap_degrees(current_abs_deg - config->position_zero_offset_deg);
+        const double signed_relative_deg = relative_deg > 180.0 ? relative_deg - 360.0 : relative_deg;
+        motor->position_origin = tracker.continuous
+                               - signed_relative_deg * (M_PI / 180.0)
+                               / ((double)direction * (double)config->encoder_angle_scale);
+    }
     motor->speed_angle_sum = 0.0;
     motor->speed_time_sum_us = 0;
     motor->previous_sample_us = esp_timer_get_time();
