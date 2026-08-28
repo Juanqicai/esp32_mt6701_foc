@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -30,6 +31,20 @@ static inline void test_log(const char *format, ...) { (void)format; }
     "esp_timer.h": """
 #pragma once
 #include <stdint.h>
+#include <stdbool.h>
+#include "esp_err.h"
+typedef void *esp_timer_handle_t;
+typedef enum { ESP_TIMER_TASK } esp_timer_dispatch_t;
+typedef struct {
+    void (*callback)(void *);
+    void *arg;
+    esp_timer_dispatch_t dispatch_method;
+    const char *name;
+    bool skip_unhandled_events;
+} esp_timer_create_args_t;
+esp_err_t esp_timer_create(const esp_timer_create_args_t *args, esp_timer_handle_t *handle);
+esp_err_t esp_timer_start_periodic(esp_timer_handle_t handle, uint64_t period_us);
+esp_err_t esp_timer_delete(esp_timer_handle_t handle);
 int64_t esp_timer_get_time(void);
 """,
     "driver/gpio.h": """
@@ -37,10 +52,13 @@ int64_t esp_timer_get_time(void);
 #include <stdint.h>
 #include "esp_err.h"
 #define GPIO_MODE_OUTPUT 1
+typedef int gpio_num_t;
 #define GPIO_MODE_INPUT 2
+#define GPIO_NUM_48 48
 #define GPIO_IS_VALID_GPIO(pin) ((pin) >= 0 && (pin) <= 48)
 #define GPIO_IS_VALID_OUTPUT_GPIO(pin) GPIO_IS_VALID_GPIO(pin)
 esp_err_t gpio_set_direction(int pin, int mode);
+esp_err_t gpio_reset_pin(int pin);
 esp_err_t gpio_set_level(int pin, uint32_t level);
 int gpio_get_level(int pin);
 """,
@@ -1078,6 +1096,17 @@ static struct spi_device_s devices[3] = {{SPI1_HOST}, {SPI2_HOST}, {SPI3_HOST}};
 static bool bus_live[3], device_live[3];
 static int free_calls[3], fail_add_host = -1;
 static int raw_override = -1;
+static bool transfer_fails;
+static uint8_t status_override, crc_override;
+static unsigned anomaly_counts[3];
+static mt6701_handle_t last_anomaly_encoder;
+
+static void observe_anomaly(mt6701_handle_t encoder, mt6701_anomaly_t anomaly, void *context)
+{
+    assert(context == anomaly_counts && encoder);
+    ++anomaly_counts[anomaly];
+    last_anomaly_encoder = encoder;
+}
 
 esp_err_t spi_bus_initialize(spi_host_device_t host, const spi_bus_config_t *config, int dma)
 {
@@ -1114,12 +1143,13 @@ esp_err_t spi_bus_remove_device(spi_device_handle_t device)
 esp_err_t spi_device_transmit(spi_device_handle_t device, spi_transaction_t *transaction)
 {
     assert(device_live[device->host] && transaction->length == 24 && transaction->rxlength == 0);
+    if (transfer_fails) return ESP_FAIL;
     uint16_t raw = raw_override >= 0 ? (uint16_t)raw_override
                                       : (device->host == SPI2_HOST ? 4096 : 12288);
     uint8_t *bytes = transaction->rx_buffer;
     bytes[0] = (uint8_t)(raw >> 6);
-    bytes[1] = (uint8_t)(raw << 2);
-    bytes[2] = 0; // 有效磁场状态，CRC 在现有驱动中不检查。
+    bytes[1] = (uint8_t)((raw << 2) | (status_override >> 2));
+    bytes[2] = (uint8_t)((status_override << 6) | crc_override);
     return ESP_OK;
 }
 
@@ -1151,6 +1181,7 @@ void esp_rom_delay_us(uint32_t us)
 
 int main(void)
 {
+    mt6701_set_anomaly_callback(observe_anomaly, anomaly_counts);
     const mt6701_config_t first_config = {
         .host = SPI2_HOST, .do_gpio = 38, .clk_gpio = 39, .csn_gpio = 47, .clock_hz = 1000000,
     };
@@ -1171,6 +1202,7 @@ int main(void)
     assert(second);
     assert(fabsf(mt6701_get_raw_radians(first) - 0.5f * (float)M_PI) < 1e-5f);
     assert(fabsf(mt6701_get_raw_radians(second) - 1.5f * (float)M_PI) < 1e-5f);
+    assert(anomaly_counts[MT6701_ANOMALY_ANGLE_JUMP] == 0); // 首帧和不同实例不互相比。
     mt6701_diagnostic_frame_t frames[MT6701_DIAGNOSTIC_FRAME_COUNT] = {};
     assert(mt6701_copy_recent_frames(first, frames, MT6701_DIAGNOSTIC_FRAME_COUNT) == 1);
     assert(frames[0].raw_angle == 4096 && frames[0].rx[0] == 0x40 && frames[0].rx[1] == 0);
@@ -1216,6 +1248,46 @@ int main(void)
     assert(fabsf(mt6701_get_raw_radians(first)
                  - (float)16380 * (float)M_PI / 8192.0f) < 1e-5f);
     raw_override = -1;
+    assert(anomaly_counts[MT6701_ANOMALY_ANGLE_JUMP] == 6); // 包括被 D13 修正掩盖的跳变。
+    assert(last_anomaly_encoder == first);
+    mt6701_deinit(first);
+
+    first = mt6701_init(&first_config);
+    assert(first);
+    raw_override = 16380;
+    assert(mt6701_get_raw_radians(first) > 0);
+    raw_override = 2;
+    assert(mt6701_get_raw_radians(first) > 0);
+    raw_override = 16380;
+    assert(mt6701_get_raw_radians(first) > 0);
+    assert(anomaly_counts[MT6701_ANOMALY_ANGLE_JUMP] == 6); // 两个方向正常跨零不触发。
+    raw_override = 2044; // 最短差恰好 45 deg，不触发。
+    assert(mt6701_get_raw_radians(first) > 0);
+    assert(anomaly_counts[MT6701_ANOMALY_ANGLE_JUMP] == 6);
+    raw_override = 4093; // 超过阈值 1 count；只报告，返回值不变。
+    assert(fabsf(mt6701_get_raw_radians(first) - 4093.0f * (float)M_PI / 8192.0f) < 1e-5f);
+    assert(anomaly_counts[MT6701_ANOMALY_ANGLE_JUMP] == 7);
+    transfer_fails = true;
+    assert(mt6701_get_raw_radians(first) < 0);
+    assert(anomaly_counts[MT6701_ANOMALY_TRANSFER_FAILED] == 1);
+    transfer_fails = false;
+    for (status_override = 1; status_override <= 3; ++status_override) {
+        assert(mt6701_get_raw_radians(first) < 0);
+    }
+    assert(anomaly_counts[MT6701_ANOMALY_MAGNETIC_STATUS] == 3);
+    for (status_override = 0; status_override <= 12; status_override += 4) {
+        crc_override = 0x3f; // 未确认的 CRC 算法及 Mg 高位均不触发指示。
+        assert(mt6701_get_raw_radians(first) > 0);
+    }
+    assert(anomaly_counts[MT6701_ANOMALY_ANGLE_JUMP] == 7);
+    assert(anomaly_counts[MT6701_ANOMALY_MAGNETIC_STATUS] == 3);
+    mt6701_set_anomaly_callback(NULL, NULL);
+    transfer_fails = true;
+    assert(mt6701_get_raw_radians(first) < 0);
+    assert(anomaly_counts[MT6701_ANOMALY_TRANSFER_FAILED] == 1);
+    transfer_fails = false;
+    status_override = crc_override = 0;
+    raw_override = -1;
     mt6701_deinit(first);
 
     mt6701_config_t software_config = first_config;
@@ -1230,6 +1302,7 @@ int main(void)
     mt6701_deinit(software);
     assert(gpio_levels[47] == 1 && gpio_levels[39] == 0 && !bus_live[SPI2_HOST]);
     puts("PASS: real MT6701 driver uses independent SPI hosts and software SSI diagnostic");
+    puts("PASS: pre-correction jumps and SSI faults are observed without changing samples; wrap/CRC do not trigger");
 }
 """
 
@@ -1239,11 +1312,12 @@ APP_MOTOR_STUB = r"""
 #include "motor.h"
 namespace app_test {
 void created();
-void calibrated();
+esp_err_t calibrated();
 void started();
 void commanded(double degrees);
 esp_err_t updated();
 void stopped();
+uint32_t diagnostic_sequence();
 }
 // 这里只替换电机硬件对象，实际编译并运行 main/main.cpp 的调度逻辑。
 class Motor {
@@ -1254,7 +1328,7 @@ public:
     explicit Motor(const motor_config_t& config) : config_(config) { app_test::created(); }
     ~Motor() { stop(); }
     esp_err_t init() { return ESP_OK; }
-    esp_err_t calibrate() { app_test::calibrated(); return ESP_OK; }
+    esp_err_t calibrate() { return app_test::calibrated(); }
     esp_err_t start() { app_test::started(); return ESP_OK; }
     esp_err_t setPosition(double degrees) { app_test::commanded(degrees); return ESP_OK; }
     esp_err_t update() { return app_test::updated(); }
@@ -1264,6 +1338,7 @@ public:
     }
     esp_err_t getZeroCrossDiagnostic(ZeroCrossDiagnostic& diagnostic) const {
         diagnostic = {};
+        diagnostic.sequence = app_test::diagnostic_sequence();
         return ESP_OK;
     }
     void stop() { app_test::stopped(); }
@@ -1279,9 +1354,11 @@ APP_HARNESS = r"""
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include "Motor.hpp"
 #include "motors.h"
 #include "esp_timer.h"
+#include "driver/gpio.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
 
@@ -1290,53 +1367,215 @@ namespace app_test {
 struct Command { double degrees; int64_t time_us; };
 std::array<Command, 8> commands{};
 int command_count, update_count, object_count, stop_count;
+int task_count, queue_count, telemetry_sends, diagnostic_sends;
+std::array<unsigned, 3> queue_lengths{};
 int64_t clock_us, started_us, last_update_us;
-void created() { ++object_count; }
-void calibrated() { clock_us += 3404000; }
+esp_timer_create_args_t probe_args{};
+uint64_t probe_period_us;
+int64_t next_probe_us;
+bool probe_running, probe_output;
+int probe_write_count;
+uint32_t probe_level;
+bool calibration_fails, quiet_run;
+mt6701_anomaly_callback_t anomaly_callback;
+void *anomaly_context;
+void emit_anomaly(mt6701_anomaly_t anomaly) {
+    assert(anomaly_callback);
+    if (!quiet_run) anomaly_callback(nullptr, anomaly, anomaly_context);
+}
+void advance_time(int64_t until_us) {
+    while (probe_running && next_probe_us <= until_us) {
+        clock_us = next_probe_us;
+        next_probe_us += probe_period_us;
+        probe_args.callback(probe_args.arg);
+    }
+    clock_us = until_us;
+}
+void created() { assert(probe_running && anomaly_callback); ++object_count; }
+esp_err_t calibrated() {
+    advance_time(20001);
+    assert(probe_level == 0);
+    emit_anomaly(MT6701_ANOMALY_ANGLE_JUMP);
+    advance_time(30000);
+    assert(probe_level == (quiet_run ? 0u : 1u));
+    advance_time(529999);
+    assert(probe_level == (quiet_run ? 0u : 1u));
+    advance_time(530000);
+    assert(probe_level == 0); // 无后续异常时高电平维持 500 ms 后恢复低。
+    advance_time(3404000);
+    if (calibration_fails) {
+        emit_anomaly(MT6701_ANOMALY_MAGNETIC_STATUS);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
 void started() { started_us = last_update_us = clock_us; }
 void commanded(double degrees) {
     assert(command_count < (int)commands.size());
     commands[command_count++] = {degrees, clock_us - started_us};
 }
 esp_err_t updated() {
-    assert(clock_us - last_update_us == 1000); // 控制更新不能被 1 s 调试周期阻塞。
+    assert(clock_us - last_update_us == 1000); // 指示器不得阻塞控制更新。
     last_update_us = clock_us;
     ++update_count;
-    return clock_us - started_us >= 4500000 ? ESP_FAIL : ESP_OK;
+    if (update_count == 500 || update_count == 800) {
+        emit_anomaly(MT6701_ANOMALY_ANGLE_JUMP);
+    }
+    if (update_count == 1250) assert(probe_level == (quiet_run ? 0u : 1u));
+    if (update_count == 1350) assert(probe_level == 0); // 连续事件延长，停止后自动熄灭。
+    if (clock_us - started_us >= 4500000) {
+        emit_anomaly(MT6701_ANOMALY_TRANSFER_FAILED);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
 }
 void stopped() { ++stop_count; }
+uint32_t diagnostic_sequence() { return (update_count >= 1500) + (update_count >= 3000); }
 }
+esp_err_t gpio_reset_pin(int pin) { assert(pin == 48); return ESP_OK; }
+esp_err_t gpio_set_direction(int pin, int mode) {
+    assert(pin == 48 && mode == GPIO_MODE_OUTPUT);
+    app_test::probe_output = true;
+    return ESP_OK;
+}
+esp_err_t gpio_set_level(int pin, uint32_t level) {
+    using namespace app_test;
+    assert(pin == 48 && level == (uint32_t)(probe_write_count % 2));
+    ++probe_write_count;
+    probe_level = level;
+    return ESP_OK;
+}
+extern "C" void mt6701_set_anomaly_callback(mt6701_anomaly_callback_t callback, void *context) {
+    assert(app_test::probe_running && app_test::object_count == 0);
+    app_test::anomaly_callback = callback;
+    app_test::anomaly_context = context;
+}
+esp_err_t esp_timer_create(const esp_timer_create_args_t *args, esp_timer_handle_t *handle) {
+    assert(app_test::probe_output && args->callback);
+    assert(args->dispatch_method == ESP_TIMER_TASK && args->skip_unhandled_events);
+    app_test::probe_args = *args;
+    *handle = &app_test::probe_args;
+    return ESP_OK;
+}
+esp_err_t esp_timer_start_periodic(esp_timer_handle_t handle, uint64_t period_us) {
+    assert(handle == &app_test::probe_args && period_us == 10000);
+    app_test::probe_period_us = period_us;
+    app_test::next_probe_us = app_test::clock_us + period_us;
+    app_test::probe_running = true;
+    return ESP_OK;
+}
+esp_err_t esp_timer_delete(esp_timer_handle_t) { assert(false); return ESP_FAIL; }
 int64_t esp_timer_get_time(void) { return app_test::clock_us; }
 TickType_t xTaskGetTickCount(void) { return (TickType_t)(app_test::clock_us / 1000); }
 void vTaskDelay(TickType_t) { assert(false && "main must not sleep for the debug interval"); }
-BaseType_t xTaskCreate(TaskFunction_t, const char *, uint32_t, void *, unsigned, void *) { return pdPASS; }
-QueueHandle_t xQueueCreate(unsigned, size_t) { return reinterpret_cast<QueueHandle_t>(1); }
-BaseType_t xQueueSend(QueueHandle_t, const void *, TickType_t) { return pdTRUE; }
+BaseType_t xTaskCreate(TaskFunction_t task, const char *name, uint32_t stack, void *queue,
+                       unsigned priority, void *) {
+    assert(task && queue && stack == 4096 && priority == tskIDLE_PRIORITY);
+    assert(std::strcmp(name, "mt6701_uart") == 0 || std::strcmp(name, "mt6701_diag") == 0);
+    ++app_test::task_count;
+    return pdPASS;
+}
+QueueHandle_t xQueueCreate(unsigned length, size_t item_size) {
+    using namespace app_test;
+    assert(item_size > 0 && (length == 4 || length == 8));
+    assert(++queue_count < (int)queue_lengths.size());
+    queue_lengths[queue_count] = length;
+    return reinterpret_cast<QueueHandle_t>(static_cast<uintptr_t>(queue_count));
+}
+BaseType_t xQueueSend(QueueHandle_t queue, const void *item, TickType_t wait) {
+    using namespace app_test;
+    assert(item && wait == 0);
+    const auto index = reinterpret_cast<uintptr_t>(queue);
+    assert(index > 0 && index <= static_cast<uintptr_t>(queue_count));
+    if (queue_lengths[index] == 8) ++telemetry_sends;
+    else ++diagnostic_sends;
+    return pdFALSE; // 模拟队列持续满：仍须每 1 ms 更新，不能等待串口。
+}
 BaseType_t xQueueReceive(QueueHandle_t, void *, TickType_t) { return pdFALSE; }
 void vTaskDelayUntil(TickType_t *previous_wake, TickType_t increment) {
     assert(increment == 1);
     *previous_wake += increment;
-    app_test::clock_us = (int64_t)*previous_wake * 1000;
+    app_test::advance_time((int64_t)*previous_wake * 1000);
 }
 
-int main() {
-    app_main();
+int main(int argc, char **argv) {
     using namespace app_test;
+    calibration_fails = argc > 1 && std::strcmp(argv[1], "calibration-fails") == 0;
+    quiet_run = argc > 1 && std::strcmp(argv[1], "quiet") == 0;
+    app_main();
+    if (calibration_fails) {
+        assert(object_count == 1 && update_count == 0 && stop_count > 0);
+        advance_time(3410000);
+        assert(probe_running && probe_level == 1);
+        advance_time(3910000);
+        assert(probe_level == 0 && probe_write_count == 5);
+        std::puts("PASS: calibration SSI failure remains visible after motor cleanup, then clears");
+        return 0;
+    }
     assert(object_count == 1 && update_count == 4500);
+    const int expected_tasks = MT6701_ABSOLUTE_POSITION_UART_ENABLED
+                             + MT6701_ZERO_CROSS_DIAGNOSTIC_UART_ENABLED;
+    assert(task_count == expected_tasks && queue_count == expected_tasks);
+    const int expected_telemetry = MT6701_ABSOLUTE_POSITION_UART_ENABLED
+        ? 1 + 4498 / MT6701_ABSOLUTE_POSITION_UART_INTERVAL_MS : 0;
+    assert(telemetry_sends == expected_telemetry);
+    assert(diagnostic_sends == (MT6701_ZERO_CROSS_DIAGNOSTIC_UART_ENABLED ? 2 : 0));
 #if MOTOR1_POSITION_DEBUG_ENABLED
-    assert(command_count == 5);
-    const double expected[] = {0, 90, 180, 270, 0};
+    constexpr int64_t command_interval_us = (int64_t)MOTOR1_POSITION_DEBUG_INTERVAL_MS * 1000;
+    constexpr size_t target_count = sizeof(MOTOR1_POSITION_DEBUG_TARGETS_DEG)
+                                  / sizeof(MOTOR1_POSITION_DEBUG_TARGETS_DEG[0]);
+    assert(command_count == 1 + (4500000 - 1000) / command_interval_us);
     for (int i = 0; i < command_count; ++i) {
-        assert(commands[i].degrees == expected[i]);
-        assert(commands[i].time_us == 1000 + (int64_t)i * 1000000);
+        assert(commands[i].degrees == MOTOR1_POSITION_DEBUG_TARGETS_DEG[i % target_count]);
+        assert(commands[i].time_us == 1000 + (int64_t)i * command_interval_us);
     }
 #else
     assert(command_count == 0);
 #endif
     assert(stop_count > 0); // 主循环遇到更新故障停机并退出，析构同样执行。
+    assert(probe_running && probe_level == 0);
+    advance_time(7910000); // 读取故障已导致 app_main 返回，定时任务仍能显示并结束脉冲。
+    assert(probe_level == (quiet_run ? 0u : 1u));
+    advance_time(8410000);
+    assert(probe_level == 0 && probe_write_count == (quiet_run ? 1 : 7));
+    std::puts("PASS: GPIO48 is low without anomalies; 500 ms indication retriggers without blocking control");
     std::puts("PASS: real main loop preserves the configured debug-target mode while updating every 1 ms");
+    std::puts("PASS: enabled log tasks retain 4096-byte stacks; full telemetry/diagnostic queues never block control");
 }
 """
+
+
+def run_app_tests(cxx, flags, env):
+    app_stubs_dir = BUILD / "app_stubs"
+    app_stubs_dir.mkdir(exist_ok=True)
+    (app_stubs_dir / "Motor.hpp").write_text(APP_MOTOR_STUB, encoding="utf-8")
+    app_harness = BUILD / "test_app.cpp"
+    app_harness.write_text(APP_HARNESS, encoding="utf-8")
+    app_executable = BUILD / ("test_app.exe" if os.name == "nt" else "test_app")
+    subprocess.run([cxx, "-std=c++20", "-DOPEN_LOOP_TEST_ENABLED=0", f"-I{app_stubs_dir}", *flags,
+                    str(ROOT / "main/main.cpp"), str(app_harness), "-o", str(app_executable)],
+                   check=True, env=env)
+    subprocess.run([str(app_executable)], check=True, env=env)
+    subprocess.run([str(app_executable), "calibration-fails"], check=True, env=env)
+    subprocess.run([str(app_executable), "quiet"], check=True, env=env)
+
+
+def run_ssi_tests(compiler, flags, env):
+    spi_harness = BUILD / "test_mt6701_hosts.c"
+    spi_harness.write_text(SPI_HARNESS, encoding="utf-8")
+    spi_executable = BUILD / ("test_mt6701.exe" if os.name == "nt" else "test_mt6701")
+    subprocess.run([compiler, "-std=gnu11", *flags, str(ROOT / "usr/mt6701/mt6701.c"),
+                    str(spi_harness), "-lm", "-o", str(spi_executable)], check=True, env=env)
+    subprocess.run([str(spi_executable)], check=True, env=env)
+
+
+def run_open_loop_tests(cxx, flags, env):
+    executable = BUILD / ("test_open_loop.exe" if os.name == "nt" else "test_open_loop")
+    subprocess.run([cxx, "-std=c++20", "-DOPEN_LOOP_TEST_ENABLED=1", *flags,
+                    f"-I{ROOT / 'main'}", str(ROOT / "main/main.cpp"),
+                    str(ROOT / "main/open_loop_test.cpp"), str(ROOT / "tests/test_open_loop.cpp"),
+                    "-o", str(executable)], check=True, env=env)
+    subprocess.run([str(executable)], check=True, env=env)
 
 
 def main():
@@ -1364,6 +1603,17 @@ def main():
     env = dict(os.environ)
     env["PATH"] = os.pathsep.join([str(Path(compiler).parent), str(Path(cxx).parent),
                                   env.get("PATH", "")])
+    if "--app-only" in sys.argv:
+        run_app_tests(cxx, flags, env)
+        return
+    if "--diagnostic-only" in sys.argv:
+        run_ssi_tests(compiler, flags, env)
+        run_app_tests(cxx, flags, env)
+        run_open_loop_tests(cxx, flags, env)
+        return
+    if "--open-loop-only" in sys.argv:
+        run_open_loop_tests(cxx, flags, env)
+        return
     objects = []
     for source in [ROOT / "usr/motor/motor.c", harness]:
         output = BUILD / (source.stem + ".o")
@@ -1374,22 +1624,9 @@ def main():
                     str(cpp_harness), *objects, "-lm", "-o", str(executable)],
                    check=True, env=env)
     subprocess.run([str(executable)], check=True, env=env)
-    spi_harness = BUILD / "test_mt6701_hosts.c"
-    spi_harness.write_text(SPI_HARNESS, encoding="utf-8")
-    spi_executable = BUILD / ("test_mt6701.exe" if os.name == "nt" else "test_mt6701")
-    subprocess.run([compiler, "-std=gnu11", *flags, str(ROOT / "usr/mt6701/mt6701.c"),
-                    str(spi_harness), "-lm", "-o", str(spi_executable)], check=True, env=env)
-    subprocess.run([str(spi_executable)], check=True, env=env)
-    app_stubs_dir = BUILD / "app_stubs"
-    app_stubs_dir.mkdir(exist_ok=True)
-    (app_stubs_dir / "Motor.hpp").write_text(APP_MOTOR_STUB, encoding="utf-8")
-    app_harness = BUILD / "test_app.cpp"
-    app_harness.write_text(APP_HARNESS, encoding="utf-8")
-    app_executable = BUILD / ("test_app.exe" if os.name == "nt" else "test_app")
-    subprocess.run([cxx, "-std=c++20", f"-I{app_stubs_dir}", *flags,
-                    str(ROOT / "main/main.cpp"), str(app_harness), "-o", str(app_executable)],
-                   check=True, env=env)
-    subprocess.run([str(app_executable)], check=True, env=env)
+    run_ssi_tests(compiler, flags, env)
+    run_app_tests(cxx, flags, env)
+    run_open_loop_tests(cxx, flags, env)
 
 
 if __name__ == "__main__":

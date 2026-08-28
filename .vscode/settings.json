@@ -1,6 +1,6 @@
 {
   "idf.customExtraVars": {},
-  "idf.currentSetup": "/home/juanqicai/.espressif/v6.1-rc1/esp-idf",
+  "idf.currentSetup": "D:\\esp-idf\\.espressif\\v5.4.4\\esp-idf",
   "idf.flashType": "UART",
   "idf.portWin": "COM6",
   "clangd.path": "/home/juanqicai/.espressif/tools/esp-clangd/esp-21.1.3_20260408/esp-clangd/bin/clangd",

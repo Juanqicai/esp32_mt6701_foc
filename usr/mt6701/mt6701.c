@@ -14,6 +14,7 @@
 #define SOFTWARE_SSI_HALF_PERIOD_US 5u
 #define D13_HALF_TURN_COUNTS      (MT6701_ANGLE_STEPS / 2u)
 #define D13_UNCORRECTED_MIN_DELTA (MT6701_ANGLE_STEPS / 4u)  /* 90 deg */
+#define DIAGNOSTIC_MAX_STEP_COUNTS (MT6701_ANGLE_STEPS / 8u) /* 45 deg; 仅观察 */
 /*
  * 历史兼容补丁而非 SSI 根因修复。它要求相邻成功采样的真实机械位移
  * 不超过 11.25 deg；在 1 ms 采样下等价于 31.25 rps (1875 rpm) 上限。
@@ -23,6 +24,21 @@
 #define D13_CORRECTION_MAX_DELTA  (MT6701_ANGLE_STEPS / 32u) /* 11.25 deg */
 
 static const char *TAG = "mt6701";
+static mt6701_anomaly_callback_t anomaly_callback;
+static void *anomaly_context;
+
+void mt6701_set_anomaly_callback(mt6701_anomaly_callback_t callback, void *context)
+{
+    anomaly_callback = callback;
+    anomaly_context = context;
+}
+
+static void report_anomaly(mt6701_handle_t encoder, mt6701_anomaly_t anomaly)
+{
+    if (anomaly_callback) {
+        anomaly_callback(encoder, anomaly, anomaly_context);
+    }
+}
 
 struct mt6701_handle_s {
     spi_host_device_t host;
@@ -234,6 +250,7 @@ float mt6701_get_raw_radians(mt6701_handle_t encoder)
         err = spi_device_transmit(encoder->spi, &transaction);
     }
     if (err != ESP_OK) {
+        report_anomaly(encoder, MT6701_ANOMALY_TRANSFER_FAILED);
         report_ssi_fault(encoder, "transaction failed", response, 0);
         return -1.0f;
     }
@@ -249,12 +266,22 @@ float mt6701_get_raw_radians(mt6701_handle_t encoder)
         % MT6701_DIAGNOSTIC_FRAME_COUNT];
     uint8_t status = frame->magnetic_status;
     if ((status & 0x03u) != 0u) {
+        report_anomaly(encoder, MT6701_ANOMALY_MAGNETIC_STATUS);
         report_ssi_fault(encoder, "magnetic field status invalid", response, status);
         return -1.0f;
     }
     encoder->error_count = 0;
 
     uint16_t raw_angle = frame->raw_angle;
+    /* 在 D13 兼容修正之前观察，避免已修正的可疑读数被诊断漏掉。
+     * 使用环绕最短差，正常 359 -> 0 deg 不会误报；首次有效采样无基准。
+     * 固定角度阈值不能证明通信损坏，长采样间隔/真实大位移也可能触发。
+     */
+    if (encoder->has_last_raw_angle &&
+        abs(wrapped_delta_counts(encoder->last_raw_angle, raw_angle))
+            > (int)DIAGNOSTIC_MAX_STEP_COUNTS) {
+        report_anomaly(encoder, MT6701_ANOMALY_ANGLE_JUMP);
+    }
     if (encoder->has_last_raw_angle &&
         is_d13_bit_corruption(encoder->last_raw_angle, raw_angle)) {
         raw_angle ^= D13_HALF_TURN_COUNTS;

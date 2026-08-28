@@ -5,6 +5,18 @@
 /* 全部电机在同一个任务内依次更新，共用此调度周期。 */
 #define MOTOR_CONTROL_PERIOD_MS 1
 
+/* 临时隔离测试：只运行 motor1 的低压、低速、限时开环；完全绕过 SSI、校准和 PID。
+ * 1：上电等 3 s，建立磁场 1 s，旋转 6 s 后关闭驱动，不循环；复位会重新测试。
+ * GPIO48 高电平表示正在通电测试，不再表示编码器异常。必须电源限流、轴可自由转动。
+ * 改回 0 即恢复原有闭环和 GPIO48 异常指示，以下测试参数不影响原闭环配置。
+ */
+#ifndef OPEN_LOOP_TEST_ENABLED
+#define OPEN_LOOP_TEST_ENABLED 0
+#endif
+#define OPEN_LOOP_TEST_VOLTAGE_V 0.6f  /* 指令电压，不是母线电压，也不是电流限制。 */
+#define OPEN_LOOP_TEST_SPEED_RPS 0.5f  /* 同步时约 30 rpm；实际转速无反馈保证。 */
+#define OPEN_LOOP_TEST_ROTATE_MS 6000  /* 含前 1 s 速度斜坡；实现限定 1..10 s。 */
+
 /* 1 号电机的位置调试：每秒换目标，不暂停 1 ms 控制更新。
  * 仅在 1 号已配置且 startup.run=true 时运行；设为 0 可关闭调试序列。
  * 路径由 position.wrap_enabled 决定；默认允许跨零走最短路径。
@@ -39,11 +51,17 @@ static const double MOTOR1_POSITION_DEBUG_TARGETS_DEG[] = {0.0, 90.0, 180.0, 270
 #define POSITION_AUTOTUNE_SETTLE_HOLD_MS 100
 
 /* MT6701 单圈绝对位置遥测：通过 ESP-IDF 控制台 UART0（115200 baud）输出。
- * 每行格式：MT6701_ABS,<motor>,count=<0..16383>,deg=<0..360)。
+ * 默认关闭周期输出，不创建遥测任务和队列；需要调试时再设为 1。
+ * 每行包含原始角度、机械位置、目标位置、速度和 Vq。
  * 不改变 FOC 采样；只发送最近一次 motor.update() 已读取的编码器值。
  */
-#define MT6701_ABSOLUTE_POSITION_UART_ENABLED 1
+#define MT6701_ABSOLUTE_POSITION_UART_ENABLED 0
 #define MT6701_ABSOLUTE_POSITION_UART_INTERVAL_MS 20
+
+/* 静默对照：关闭跨零诊断打印任务和队列，不影响采样检查、异常快照与停扭矩保护。
+ * 全局日志和控制台也已在 sdkconfig / sdkconfig.defaults 中关闭。
+ */
+#define MT6701_ZERO_CROSS_DIAGNOSTIC_UART_ENABLED 0
 
 /*
  * 初始化与初始运行参数只在这里修改；参数在构造 Motor 时复制。
