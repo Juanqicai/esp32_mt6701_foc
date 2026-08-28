@@ -11,6 +11,7 @@ class Motor final {
 public:
     using Config = motor_config_t;
     using State = motor_state_t;
+    using ZeroCrossDiagnostic = motor_zero_cross_diagnostic_t;
     using Direction = motor_direction_t;
 
     explicit Motor(const Config& config) noexcept;
@@ -30,6 +31,7 @@ public:
     esp_err_t setVq(float volts);
     esp_err_t update();
     esp_err_t getState(State& state) const;
+    esp_err_t getZeroCrossDiagnostic(ZeroCrossDiagnostic& diagnostic) const;
     void stop();
     void deinit();
 

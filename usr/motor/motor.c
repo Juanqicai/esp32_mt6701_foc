@@ -42,6 +42,7 @@ struct motor_s {
     double fast_speed_angle_sum;
     float speed_integral_v;
     uint32_t zero_cross_rejection_count;
+    motor_zero_cross_diagnostic_t zero_cross_diagnostic;
 };
 
 /* 仅记录外设所有权；控制状态、积分和编码器数据都在各实例内。 */
@@ -109,6 +110,18 @@ static angle_sample_result_t read_tracked_angle(
     }
     tracker->previous = angle;
     return ANGLE_SAMPLE_OK;
+}
+
+static void capture_zero_cross_diagnostic(motor_handle_t motor, int64_t captured_at_us,
+                                          float previous_angle, float rejected_delta)
+{
+    motor_zero_cross_diagnostic_t *diagnostic = &motor->zero_cross_diagnostic;
+    ++diagnostic->sequence;
+    diagnostic->captured_at_us = captured_at_us;
+    diagnostic->previous_angle_rad = previous_angle;
+    diagnostic->rejected_delta_rad = rejected_delta;
+    diagnostic->frame_count = (uint8_t)mt6701_copy_recent_frames(
+        motor->encoder, diagnostic->frames, MT6701_DIAGNOSTIC_FRAME_COUNT);
 }
 
 static bool config_is_valid(const motor_config_t *config)
@@ -550,6 +563,9 @@ esp_err_t motor_update(motor_handle_t motor)
         return motor_fail(motor, ESP_FAIL, "encoder read failed");
     }
     if (sample_result == ANGLE_SAMPLE_REJECTED_AT_ZERO) {
+        if (motor->zero_cross_rejection_count == 0u) {
+            capture_zero_cross_diagnostic(motor, now_us, motor->tracker.previous, rejected_delta);
+        }
         /* 不允许异常跨零值重写位置；本周期将扭矩置零，避免位置环产生大电流。 */
         motor->speed_integral_v = 0.0f;
         motor->speed_angle_sum = 0.0;
@@ -630,6 +646,16 @@ esp_err_t motor_get_state(motor_handle_t motor, motor_state_t *state)
         return ESP_ERR_INVALID_ARG;
     }
     *state = motor->state;
+    return ESP_OK;
+}
+
+esp_err_t motor_get_zero_cross_diagnostic(motor_handle_t motor,
+                                          motor_zero_cross_diagnostic_t *diagnostic)
+{
+    if (!motor || !diagnostic) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    *diagnostic = motor->zero_cross_diagnostic;
     return ESP_OK;
 }
 

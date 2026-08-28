@@ -25,6 +25,44 @@ struct Mt6701PositionSample {
     float vq_v;
 };
 
+struct ZeroCrossDiagnosticSample {
+    const char *motor_name;
+    motor_zero_cross_diagnostic_t diagnostic;
+};
+
+static void mt6701_zero_cross_diagnostic_task(void *argument)
+{
+    QueueHandle_t queue = static_cast<QueueHandle_t>(argument);
+    constexpr float kRadiansToDegrees = 57.29577951308232f;
+    while (true) {
+        ZeroCrossDiagnosticSample sample{};
+        if (xQueueReceive(queue, &sample, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+        const auto& diagnostic = sample.diagnostic;
+        ESP_LOGW("MT6701_DIAG",
+                 "%s zero-cross seq=%lu,captured_us=%lld,prev_deg=%.3f,delta_deg=%.3f,frames=%u",
+                 sample.motor_name, static_cast<unsigned long>(diagnostic.sequence),
+                 static_cast<long long>(diagnostic.captured_at_us),
+                 static_cast<double>(diagnostic.previous_angle_rad * kRadiansToDegrees),
+                 static_cast<double>(diagnostic.rejected_delta_rad * kRadiansToDegrees),
+                 static_cast<unsigned>(diagnostic.frame_count));
+        for (uint8_t i = 0; i < diagnostic.frame_count; ++i) {
+            const auto& frame = diagnostic.frames[i];
+            ESP_LOGW("MT6701_DIAG",
+                     "%s frame=%u,rx=%02X%02X%02X,raw=%u,raw_deg=%.3f,mg=0x%X,"
+                     "crc_rx=0x%02X,crc_calc=0x%02X,crc_match=%u",
+                     sample.motor_name, static_cast<unsigned>(i), frame.rx[0], frame.rx[1],
+                     frame.rx[2], static_cast<unsigned>(frame.raw_angle),
+                     static_cast<double>(frame.raw_angle * 360.0f / 16384.0f),
+                     static_cast<unsigned>(frame.magnetic_status),
+                     static_cast<unsigned>(frame.crc_received),
+                     static_cast<unsigned>(frame.crc_calculated),
+                     static_cast<unsigned>(frame.crc_matches));
+        }
+    }
+}
+
 /* UART 发送可能等待 FIFO 空间，必须放在低优先级任务，不能阻塞 1 ms FOC 任务。 */
 static void mt6701_uart_telemetry_task(void *argument)
 {
@@ -126,6 +164,16 @@ extern "C" void app_main(void)
     size_t position_debug_step = 0;
     int64_t next_position_debug_us = esp_timer_get_time();
     int64_t next_absolute_position_uart_us = esp_timer_get_time();
+    QueueHandle_t zero_cross_diagnostic_queue = xQueueCreate(4, sizeof(ZeroCrossDiagnosticSample));
+    if (!zero_cross_diagnostic_queue ||
+        xTaskCreate(mt6701_zero_cross_diagnostic_task, "mt6701_diag", 3072,
+                    zero_cross_diagnostic_queue, tskIDLE_PRIORITY, nullptr) != pdPASS) {
+        ESP_LOGE(TAG, "failed to create MT6701 zero-cross diagnostic task");
+        stop_all();
+        return;
+    }
+    std::array<uint32_t, MOTOR_CONFIG_COUNT> last_zero_cross_diagnostic_sequence{};
+
     QueueHandle_t telemetry_queue = nullptr;
     if (MT6701_ABSOLUTE_POSITION_UART_ENABLED) {
         telemetry_queue = xQueueCreate(8, sizeof(Mt6701PositionSample));
@@ -168,6 +216,19 @@ extern "C" void app_main(void)
                 ESP_LOGE(TAG, "%s update failed: %s; all motors stopped",
                          motor->name(), esp_err_to_name(error));
                 return;
+            }
+        }
+
+        for (size_t i = 0; i < motors.size(); ++i) {
+            if (!motors[i]) continue;
+            Motor::ZeroCrossDiagnostic diagnostic{};
+            if (motors[i]->getZeroCrossDiagnostic(diagnostic) == ESP_OK &&
+                diagnostic.sequence != 0 &&
+                diagnostic.sequence != last_zero_cross_diagnostic_sequence[i]) {
+                last_zero_cross_diagnostic_sequence[i] = diagnostic.sequence;
+                const ZeroCrossDiagnosticSample sample{motors[i]->name(), diagnostic};
+                /* 队列满时丢弃诊断快照，控制任务绝不等待串口。 */
+                (void)xQueueSend(zero_cross_diagnostic_queue, &sample, 0);
             }
         }
 

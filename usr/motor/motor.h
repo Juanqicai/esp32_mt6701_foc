@@ -91,6 +91,15 @@ typedef struct {
     float vq_limit_v;                   /* 母线电压 / sqrt(3)，SVPWM 线性范围 */
 } motor_state_t;
 
+typedef struct {
+    uint32_t sequence;
+    int64_t captured_at_us;
+    float previous_angle_rad;
+    float rejected_delta_rad;
+    uint8_t frame_count;
+    mt6701_diagnostic_frame_t frames[MT6701_DIAGNOSTIC_FRAME_COUNT];
+} motor_zero_cross_diagnostic_t;
+
 /*
  * 所有接口由同一个任务调用；不在 ISR 或另一个任务中同时修改电机。
  * 支持 Vq 直控、速度 PI、位置 P + 速度 PI；Ud 固定为 0，没有电流环。
@@ -156,6 +165,10 @@ esp_err_t motor_update(motor_handle_t motor);
 
 /* 复制状态，不访问硬件；speed_rps 正方向同正 Vq，旧位置/平均速度沿用原始方向。 */
 esp_err_t motor_get_state(motor_handle_t motor, motor_state_t *state);
+
+/* 复制最新一次被跨零保护拒绝的 SSI 帧快照；sequence=0 表示尚未触发。 */
+esp_err_t motor_get_zero_cross_diagnostic(motor_handle_t motor,
+                                          motor_zero_cross_diagnostic_t *diagnostic);
 
 /* 立即禁用驱动器、清零目标与 PI；正常停机保留校准、命令方向和累计位置。 */
 void motor_stop(motor_handle_t motor);

@@ -9,7 +9,7 @@
  * 仅在 1 号已配置且 startup.run=true 时运行；设为 0 可关闭调试序列。
  * 路径由 position.wrap_enabled 决定；默认允许跨零走最短路径。
  */
-#define MOTOR1_POSITION_DEBUG_ENABLED 1
+#define MOTOR1_POSITION_DEBUG_ENABLED 0
 #define MOTOR1_POSITION_DEBUG_INTERVAL_MS 1000
 static const double MOTOR1_POSITION_DEBUG_TARGETS_DEG[] = {0.0, 90.0, 180.0, 270.0};
 
@@ -44,6 +44,7 @@ static const motor_config_t MOTOR_CONFIGS[] = {
             .clk_gpio = 39,
             .csn_gpio = 47,
             .clock_hz = 1000000,
+            .use_software_ssi = false, /* 软件 SSI 诊断失败；默认恢复硬件 SPI Mode 1。 */
         },
         .enable_gpio = 1,
         .pole_pairs = 14,
@@ -58,7 +59,7 @@ static const motor_config_t MOTOR_CONFIGS[] = {
             .kp = 1.0f,
             .ki = 2.0f,
             .voltage_limit_v = 5.0f,
-            .max_speed_rps = 20.0f,
+            .max_speed_rps = 20.0f, /* D13 SSI 兼容补丁：1 ms 下勿超过 31.25 rps；改周期须重算。 */
             .acceleration_rps2 = 2.0f,
             .filter_time_s = 0.01f,
             .max_sample_interval_ms = 20,
@@ -97,6 +98,7 @@ static const motor_config_t MOTOR_CONFIGS[] = {
             .clk_gpio = -1,
             .csn_gpio = -1,
             .clock_hz = 1000000,
+            .use_software_ssi = false,
         },
         .enable_gpio = -1,
         .pole_pairs = 14,

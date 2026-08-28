@@ -86,6 +86,11 @@ esp_err_t Motor::getState(State& state) const
     return handle_ ? motor_get_state(handle_, &state) : ESP_ERR_INVALID_STATE;
 }
 
+esp_err_t Motor::getZeroCrossDiagnostic(ZeroCrossDiagnostic& diagnostic) const
+{
+    return handle_ ? motor_get_zero_cross_diagnostic(handle_, &diagnostic) : ESP_ERR_INVALID_STATE;
+}
+
 void Motor::stop()
 {
     motor_stop(handle_);

@@ -37,10 +37,17 @@ int64_t esp_timer_get_time(void);
 #include <stdint.h>
 #include "esp_err.h"
 #define GPIO_MODE_OUTPUT 1
+#define GPIO_MODE_INPUT 2
 #define GPIO_IS_VALID_GPIO(pin) ((pin) >= 0 && (pin) <= 48)
 #define GPIO_IS_VALID_OUTPUT_GPIO(pin) GPIO_IS_VALID_GPIO(pin)
 esp_err_t gpio_set_direction(int pin, int mode);
 esp_err_t gpio_set_level(int pin, uint32_t level);
+int gpio_get_level(int pin);
+""",
+    "esp_rom_sys.h": """
+#pragma once
+#include <stdint.h>
+void esp_rom_delay_us(uint32_t us);
 """,
     "freertos/FreeRTOS.h": """
 #pragma once
@@ -253,6 +260,14 @@ float mt6701_get_raw_radians(mt6701_handle_t encoder)
     ++rig->reads;
     return rig->read_fails ? -1.0f : rig->raw_angle;
 }
+size_t mt6701_copy_recent_frames(mt6701_handle_t encoder,
+                                 mt6701_diagnostic_frame_t *frames, size_t max_frames)
+{
+    (void)encoder;
+    (void)frames;
+    (void)max_frames;
+    return 0;
+}
 void mt6701_deinit(mt6701_handle_t encoder) { if (encoder) rigs[encoder->index].encoder_live = false; }
 
 /* 原有单电机测试复用第一套 fixture，双实例测试使用同一组外设桩。 */
@@ -391,6 +406,12 @@ static void test_zero_crossing_jump_guard(void)
     near(rejected.encoder_angle_rad, before.encoder_angle_rad, 1e-6);
     near(rejected.vq_v, 0, 1e-6);
     assert(rejected.calibrated && rejected.enabled && rejected.fault == ESP_OK);
+    motor_zero_cross_diagnostic_t diagnostic = {};
+    assert(motor_get_zero_cross_diagnostic(motor, &diagnostic) == ESP_OK);
+    assert(diagnostic.sequence == 1 && diagnostic.frame_count == 0);
+    assert(diagnostic.captured_at_us == now_us);
+    near(diagnostic.previous_angle_rad, 6.20f, 1e-6);
+    near(diagnostic.rejected_delta_rad, 3.50f - 6.20f, 1e-6);
 
     raw_angle = 6.22f;
     now_us += 1000;
@@ -1049,12 +1070,14 @@ SPI_HARNESS = r"""
 #include <stdbool.h>
 #include <stdio.h>
 #include "driver/spi_master.h"
+#include "driver/gpio.h"
 #include "mt6701.h"
 
 struct spi_device_s { spi_host_device_t host; };
 static struct spi_device_s devices[3] = {{SPI1_HOST}, {SPI2_HOST}, {SPI3_HOST}};
 static bool bus_live[3], device_live[3];
 static int free_calls[3], fail_add_host = -1;
+static int raw_override = -1;
 
 esp_err_t spi_bus_initialize(spi_host_device_t host, const spi_bus_config_t *config, int dma)
 {
@@ -1075,8 +1098,8 @@ esp_err_t spi_bus_add_device(spi_host_device_t host, const spi_device_interface_
                            spi_device_handle_t *device)
 {
     assert(bus_live[host] && !device_live[host]);
-    assert(config->mode == 1 && config->queue_size == 1 && config->clock_speed_hz == 1000000);
-    assert(config->spics_io_num == 47);
+    assert(config->queue_size == 1 && config->clock_speed_hz == 1000000 && config->mode == 1);
+    assert(config->spics_io_num == (host == SPI2_HOST ? 47 : 10));
     if ((int)host == fail_add_host) return ESP_FAIL;
     device_live[host] = true;
     *device = &devices[host];
@@ -1091,12 +1114,39 @@ esp_err_t spi_bus_remove_device(spi_device_handle_t device)
 esp_err_t spi_device_transmit(spi_device_handle_t device, spi_transaction_t *transaction)
 {
     assert(device_live[device->host] && transaction->length == 24 && transaction->rxlength == 0);
-    uint16_t raw = device->host == SPI2_HOST ? 4096 : 12288;
+    uint16_t raw = raw_override >= 0 ? (uint16_t)raw_override
+                                      : (device->host == SPI2_HOST ? 4096 : 12288);
     uint8_t *bytes = transaction->rx_buffer;
     bytes[0] = (uint8_t)(raw >> 6);
     bytes[1] = (uint8_t)(raw << 2);
     bytes[2] = 0; // 有效磁场状态，CRC 在现有驱动中不检查。
     return ESP_OK;
+}
+
+static uint32_t gpio_levels[49];
+static uint32_t gpio_input_bits;
+static int gpio_input_bit_index;
+static int gpio_delay_calls;
+esp_err_t gpio_set_direction(int pin, int mode)
+{
+    assert(pin >= 0 && pin <= 48 && (mode == GPIO_MODE_INPUT || mode == GPIO_MODE_OUTPUT));
+    return ESP_OK;
+}
+esp_err_t gpio_set_level(int pin, uint32_t level)
+{
+    assert(pin >= 0 && pin <= 48);
+    gpio_levels[pin] = level;
+    return ESP_OK;
+}
+int gpio_get_level(int pin)
+{
+    assert(pin >= 0 && pin <= 48);
+    return (gpio_input_bits >> (23 - gpio_input_bit_index++)) & 1u;
+}
+void esp_rom_delay_us(uint32_t us)
+{
+    assert(us == 5);
+    ++gpio_delay_calls;
 }
 
 int main(void)
@@ -1121,6 +1171,9 @@ int main(void)
     assert(second);
     assert(fabsf(mt6701_get_raw_radians(first) - 0.5f * (float)M_PI) < 1e-5f);
     assert(fabsf(mt6701_get_raw_radians(second) - 1.5f * (float)M_PI) < 1e-5f);
+    mt6701_diagnostic_frame_t frames[MT6701_DIAGNOSTIC_FRAME_COUNT] = {};
+    assert(mt6701_copy_recent_frames(first, frames, MT6701_DIAGNOSTIC_FRAME_COUNT) == 1);
+    assert(frames[0].raw_angle == 4096 && frames[0].rx[0] == 0x40 && frames[0].rx[1] == 0);
     mt6701_deinit(first);
     assert(!bus_live[SPI2_HOST] && bus_live[SPI3_HOST] && device_live[SPI3_HOST]);
     assert(free_calls[SPI2_HOST] == 1 && free_calls[SPI3_HOST] == 0);
@@ -1135,8 +1188,48 @@ int main(void)
     mt6701_deinit(second);
     assert(bus_live[SPI2_HOST] && !bus_live[SPI3_HOST]);
     assert(fabsf(mt6701_get_raw_radians(first) - 0.5f * (float)M_PI) < 1e-5f);
+    raw_override = 16380;
+    assert(fabsf(mt6701_get_raw_radians(first)
+                 - (float)16380 * (float)M_PI / 8192.0f) < 1e-5f);
+    raw_override = 8194;
+    assert(fabsf(mt6701_get_raw_radians(first)
+                 - (float)2 * (float)M_PI / 8192.0f) < 1e-5f);
+    raw_override = 8207;
+    assert(fabsf(mt6701_get_raw_radians(first)
+                 - (float)15 * (float)M_PI / 8192.0f) < 1e-5f);
+    raw_override = 1364;
+    assert(fabsf(mt6701_get_raw_radians(first)
+                 - (float)1364 * (float)M_PI / 8192.0f) < 1e-5f);
+    raw_override = 9563;
+    assert(fabsf(mt6701_get_raw_radians(first)
+                 - (float)1371 * (float)M_PI / 8192.0f) < 1e-5f);
+    raw_override = 55;
+    assert(fabsf(mt6701_get_raw_radians(first)
+                 - (float)55 * (float)M_PI / 8192.0f) < 1e-5f);
+    raw_override = 8247;
+    assert(fabsf(mt6701_get_raw_radians(first)
+                 - (float)55 * (float)M_PI / 8192.0f) < 1e-5f);
+    raw_override = 8237;
+    assert(fabsf(mt6701_get_raw_radians(first)
+                 - (float)45 * (float)M_PI / 8192.0f) < 1e-5f);
+    raw_override = 16380;
+    assert(fabsf(mt6701_get_raw_radians(first)
+                 - (float)16380 * (float)M_PI / 8192.0f) < 1e-5f);
+    raw_override = -1;
     mt6701_deinit(first);
-    puts("PASS: real MT6701 driver uses independent SPI hosts and releases only owned resources");
+
+    mt6701_config_t software_config = first_config;
+    software_config.use_software_ssi = true;
+    gpio_input_bits = ((uint32_t)8194 << 10); /* D13..D0 + Mg=0 + CRC=0 */
+    gpio_input_bit_index = gpio_delay_calls = 0;
+    mt6701_handle_t software = mt6701_init(&software_config);
+    assert(software && gpio_levels[47] == 1 && gpio_levels[39] == 0);
+    assert(fabsf(mt6701_get_raw_radians(software)
+                 - (float)8194 * (float)M_PI / 8192.0f) < 1e-5f);
+    assert(gpio_input_bit_index == 24 && gpio_delay_calls == 49);
+    mt6701_deinit(software);
+    assert(gpio_levels[47] == 1 && gpio_levels[39] == 0 && !bus_live[SPI2_HOST]);
+    puts("PASS: real MT6701 driver uses independent SPI hosts and software SSI diagnostic");
 }
 """
 
@@ -1156,6 +1249,7 @@ void stopped();
 class Motor {
 public:
     using State = motor_state_t;
+    using ZeroCrossDiagnostic = motor_zero_cross_diagnostic_t;
 
     explicit Motor(const motor_config_t& config) : config_(config) { app_test::created(); }
     ~Motor() { stop(); }
@@ -1166,6 +1260,10 @@ public:
     esp_err_t update() { return app_test::updated(); }
     esp_err_t getState(State& state) const {
         state = {};
+        return ESP_OK;
+    }
+    esp_err_t getZeroCrossDiagnostic(ZeroCrossDiagnostic& diagnostic) const {
+        diagnostic = {};
         return ESP_OK;
     }
     void stop() { app_test::stopped(); }
@@ -1182,6 +1280,7 @@ APP_HARNESS = r"""
 #include <cstdint>
 #include <cstdio>
 #include "Motor.hpp"
+#include "motors.h"
 #include "esp_timer.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
@@ -1223,14 +1322,19 @@ void vTaskDelayUntil(TickType_t *previous_wake, TickType_t increment) {
 int main() {
     app_main();
     using namespace app_test;
-    assert(object_count == 1 && update_count == 4500 && command_count == 5);
+    assert(object_count == 1 && update_count == 4500);
+#if MOTOR1_POSITION_DEBUG_ENABLED
+    assert(command_count == 5);
     const double expected[] = {0, 90, 180, 270, 0};
     for (int i = 0; i < command_count; ++i) {
         assert(commands[i].degrees == expected[i]);
         assert(commands[i].time_us == 1000 + (int64_t)i * 1000000);
     }
+#else
+    assert(command_count == 0);
+#endif
     assert(stop_count > 0); // 主循环遇到更新故障停机并退出，析构同样执行。
-    std::puts("PASS: real main loop issues 0/90/180/270 every 1 s while updating every 1 ms");
+    std::puts("PASS: real main loop preserves the configured debug-target mode while updating every 1 ms");
 }
 """
 
